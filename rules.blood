@@ -1,0 +1,323 @@
+/// Which paths to keep and what to call them, and which text to replace.
+namespace filterrepo
+
+/// One `--path...` option. They apply in the order given.
+pub enum PathRule {
+    Match { path: Vec<u8> }
+    Glob { glob: Vec<u8> }
+    Pattern { pattern: Regex }
+    Rename { from: Vec<u8>, to: Vec<u8> }
+    RenamePattern { pattern: Regex }
+}
+
+pub struct PathRules {
+    pub rules: Vec<PathRule> = []
+    /// Keep what matches, instead of dropping it.
+    pub inclusive: bool = true
+    pub base_name: bool = false
+}
+
+fn PathRule.is_rename(r: PathRule) -> bool { r is .Rename { .. } || r is .RenamePattern { .. } }
+
+pub fn PathRules.has_renames(p: PathRules) -> bool {
+    for r in p.rules { if r.is_rename() { return true } }
+    false
+}
+
+/// Without any filter every path stays.
+pub fn PathRules.finish(mut p: PathRules) {
+    for r in p.rules { if !r.is_rename() { return } }
+    p.inclusive = false
+}
+
+fn check_path(path: [u8], whole: [u8]) fails { Stop } {
+    if path.len > 0 && path[0] == '/' { fail Stop.error("Pathnames cannot begin with a '/'") }
+    let parts = Pieces { data: path, mark: '/' }
+    while parts.next() is .Some(part) {
+        if std.bytes.eq(part, b".") || std.bytes.eq(part, b"..") {
+            fail Stop.error("Invalid path component '${printable(part)}' found in '${printable(whole)}'")
+        }
+    }
+}
+
+pub fn PathRules.add_match(mut p: PathRules, path: [u8]) fails { Stop } {
+    check_path(path, path)?
+    p.rules.push(.Match(path.to_vec()))
+}
+
+fn PathRules.push_glob(mut p: PathRules, glob: [u8]) {
+    p.rules.push(.Glob(glob.to_vec()))
+    // A glob that names a directory covers what is in it.
+    if std.bytes.ends_with(glob, b"*") { return }
+    let deeper = glob.to_vec()
+    deeper.push_str(if std.bytes.ends_with(glob, b"/") { "*" } else { "/*" })
+    p.rules.push(.Glob(move deeper))
+}
+
+pub fn PathRules.add_glob(mut p: PathRules, glob: [u8]) fails { Stop } {
+    check_path(glob, glob)?
+    p.push_glob(glob)
+}
+
+pub fn PathRules.add_regex(mut p: PathRules, pattern: [u8]) fails { Stop } {
+    check_path(pattern, pattern)?
+    p.rules.push(.Pattern(Regex.compile(pattern, b"")?))
+}
+
+fn slashes_differ(from: [u8], to: [u8]) -> bool {
+    from.len > 0 && to.len > 0 && std.bytes.ends_with(from, b"/") != std.bytes.ends_with(to, b"/")
+}
+
+/// Takes `OLD:NEW`.
+pub fn PathRules.add_rename(mut p: PathRules, pair: [u8]) fails { Stop } {
+    if std.bytes.count_byte(pair, ':') != 1 {
+        fail Stop.error("--path-rename expects one colon in its argument: <old_name:new_name>.")
+    }
+    let colon = std.bytes.find_byte(pair, 0, pair.len, ':')
+    let from = pair[..colon]
+    let to = pair[colon + 1..]
+    if slashes_differ(from, to) {
+        fail Stop.error("With --path-rename, if OLD_NAME and NEW_NAME are both non-empty and either ends with a slash then both must.")
+    }
+    check_path(from, pair)?
+    check_path(to, pair)?
+    p.rules.push(.Rename { from: from.to_vec(), to: to.to_vec() })
+}
+
+fn as_directory(name: [u8]) -> Vec<u8> {
+    let dir = name.to_vec()
+    if !std.bytes.ends_with(name, b"/") { dir.push('/') }
+    dir
+}
+
+/// Makes a directory the new root.
+pub fn PathRules.add_subdirectory(mut p: PathRules, name: [u8]) fails { Stop } {
+    let dir = as_directory(name)
+    p.add_match(dir)?
+    dir.push(':')
+    p.add_rename(dir)?
+}
+
+/// Moves everything into a directory.
+pub fn PathRules.add_to_subdirectory(mut p: PathRules, name: [u8]) fails { Stop } {
+    let pair: Vec<u8> = [':']
+    for c in as_directory(name) { pair.push(c) }
+    p.add_rename(pair)?
+}
+
+fn split_arrow(line: [u8]) -> ([u8], Option<[u8]>) from { line } {
+    match std.bytes.rfind(line, b"==>") {
+        .Some(i) => (line[..i], .Some(line[i + 3..]))
+        .None => (line, .None)
+    }
+}
+
+fn after(line: [u8], prefix: str) -> Option<[u8]> {
+    if std.bytes.starts_with(line, prefix) { .Some(line[prefix.len()..]) } else { .None }
+}
+
+fn trim_line_end(line: [u8]) -> [u8] {
+    let end = line.len
+    while end > 0 && (line[end - 1] == '\r' || line[end - 1] == '\n') { end -= 1 }
+    line[..end]
+}
+
+/// Reads the text of a `--paths-from-file` file.
+pub fn PathRules.add_file(mut p: PathRules, text: [u8], name: str) fails { Stop } {
+    let all = lines(text)
+    while all.next() is .Some(raw) {
+        let whole = trim_line_end(raw)
+        if whole.len == 0 || whole[0] == '#' { continue }
+        let (line, to) = split_arrow(whole)
+        if after(line, "regex:") is .Some(pattern) {
+            if to is .Some(new) {
+                p.rules.push(.RenamePattern(Regex.compile(pattern, new)?))
+            } else {
+                p.rules.push(.Pattern(Regex.compile(pattern, b"")?))
+            }
+        } else if after(line, "glob:") is .Some(glob) {
+            if to.is_some() { fail Stop.error("In $name, 'glob:' and '==>' are incompatible (renaming globs makes no sense)") }
+            p.push_glob(glob)
+        } else {
+            let from = after(line, "literal:") ?? line
+            if to is .Some(new) {
+                if slashes_differ(from, new) {
+                    fail Stop.error("When rename directories, if OLDNAME and NEW_NAME are both non-empty and either ends with a slash then both must.")
+                }
+                p.rules.push(.Rename { from: from.to_vec(), to: new.to_vec() })
+            } else {
+                p.rules.push(.Match(from.to_vec()))
+            }
+        }
+    }
+}
+
+/// Whether `path` is `wanted` or lies below it.
+fn covers(wanted: [u8], path: [u8]) -> bool {
+    if wanted.len == 0 { return true }
+    std.bytes.starts_with(path, wanted)
+        && (wanted[wanted.len - 1] == '/' || path.len == wanted.len || path[wanted.len] == '/')
+}
+
+/// The new name of a path, or `.None` if it is not wanted.
+pub fn PathRules.apply(p: PathRules, path: [u8]) -> Option<Vec<u8>> fails { Stop } {
+    let full = path.to_vec()
+    let wanted = false
+    let start = if p.base_name { match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 } } else { 0 }
+    for r in p.rules {
+        match r {
+            .Match(wanted_path) => if !wanted { wanted = covers(wanted_path, full.view_of()[start..]) }
+            .Glob(glob) => if !wanted { wanted = glob_matches(glob, full.view_of()[start..]) }
+            .Pattern(pattern) => if !wanted { wanted = pattern.is_match(full.view_of()[start..]) }
+            .Rename { from, to } => if covers(from, full) {
+                let renamed = to.clone()
+                for c in full.view_of()[from.len()..] { renamed.push(c) }
+                full = renamed
+            }
+            .RenamePattern(pattern) => if pattern.replace(full)? is .Some(renamed) { full = renamed.into_vec() }
+        }
+    }
+    if wanted == p.inclusive { .Some(full) } else { .None }
+}
+
+struct Literal {
+    from: Vec<u8>
+    to: Vec<u8>
+}
+
+/// What a `--replace-text` or `--replace-message` file asks for: first all literals, then all
+/// patterns.
+pub struct TextRules {
+    priv literals: Vec<Literal> = []
+    priv patterns: Vec<Regex> = []
+}
+
+pub fn TextRules.parse(text: [u8]) -> TextRules fails { Stop } {
+    let t = TextRules {}
+    let all = lines(text)
+    while all.next() is .Some(raw) {
+        let (line, new) = split_arrow(trim_line_end(raw))
+        let to = new ?? b"***REMOVED***"
+        if after(line, "regex:") is .Some(pattern) && pattern.len > 0 {
+            t.patterns.push(Regex.compile(pattern, to)?)
+        } else if after(line, "glob:") is .Some(glob) && glob.len > 0 {
+            t.patterns.push(Regex.compile(glob_to_regex(glob), to)?)
+        } else {
+            let from = after(line, "literal:") ?? line
+            if from.len > 0 { t.literals.push(Literal { from: from.to_vec(), to: to.to_vec() }) }
+        }
+    }
+    t
+}
+
+fn Literal.replace(l: Literal, data: [u8]) -> Option<std.bytes.Bytes> {
+    let hit = std.bytes.find(data, 0, data.len, l.from)
+    if hit == data.len { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len + l.to.len())
+    let at: u64 = 0
+    while hit < data.len {
+        out.push_bytes(data[at..hit])
+        out.push_bytes(l.to)
+        at = hit + l.from.len()
+        hit = std.bytes.find(data, at, data.len, l.from)
+    }
+    out.push_bytes(data[at..])
+    .Some(out)
+}
+
+/// The new text, or `.None` if nothing in it matches.
+pub fn TextRules.apply(t: TextRules, data: [u8]) -> Option<std.bytes.Bytes> fails { Stop } {
+    let now: Option<std.bytes.Bytes> = .None
+    for l in t.literals {
+        let next = if now is .Some(text) { l.replace(text) } else { l.replace(data) }
+        if next.is_some() { now = move next }
+    }
+    for r in t.patterns {
+        let next = if now is .Some(text) { r.replace(text)? } else { r.replace(data)? }
+        if next.is_some() { now = move next }
+    }
+    now
+}
+
+priv fn renamed(p: PathRules, path: [u8]) -> str fails { Stop } {
+    match p.apply(path)? { .Some(name) => std.text.from_utf8_lossy(name), .None => "(dropped)" }
+}
+
+test "path rules" {
+    let p = PathRules {}
+    p.add_match(b"src")?
+    p.add_rename(b"src/old:src/new")?
+    p.finish()
+    assert renamed(p, b"src/a")? == "src/a"
+    assert renamed(p, b"src/old/a")? == "src/new/a"
+    assert renamed(p, b"srcs/a")? == "(dropped)"
+    p.inclusive = false
+    assert renamed(p, b"src/a")? == "(dropped)"
+    assert renamed(p, b"b")? == "b"
+}
+
+test "subdirectory rules" {
+    let p = PathRules {}
+    p.add_subdirectory(b"lib")?
+    p.finish()
+    assert renamed(p, b"lib/a/b")? == "a/b"
+    assert renamed(p, b"lib2/a")? == "(dropped)"
+    let q = PathRules {}
+    q.add_to_subdirectory(b"lib")?
+    q.finish()
+    assert renamed(q, b"a/b")? == "lib/a/b"
+}
+
+test "globs cover directories and base names" {
+    let p = PathRules {}
+    p.add_glob(b"d*/x")?
+    p.finish()
+    assert renamed(p, b"dir/x/y")? == "dir/x/y"
+    let q = PathRules { base_name: true }
+    q.add_glob(b"*.md")?
+    q.add_regex(b"^R.*E$")?
+    q.finish()
+    assert renamed(q, b"d/a.md")? == "d/a.md"
+    assert renamed(q, b"d/README")? == "d/README"
+    assert renamed(q, b"a.md/c")? == "(dropped)"
+}
+
+test "a file of paths" {
+    let p = PathRules {}
+    p.add_file(b"# note\n\nliteral:a b\r\nglob:*.c\nregex:^x[0-9]$\nold/==>new/\nregex:(.*)\\.c$==>\\1.h\n", "f")?
+    p.finish()
+    assert renamed(p, b"a b")? == "a b"
+    assert renamed(p, b"q/z.c")? == "q/z.h"
+    assert renamed(p, b"x7")? == "x7"
+    assert renamed(p, b"old/z.c")? == "new/z.h"
+    assert renamed(p, b"other")? == "(dropped)"
+}
+
+priv fn refused(pair: [u8]) -> str {
+    let p = PathRules {}
+    try {
+        p.add_rename(pair)?
+        ""
+    } catch { Stop { text, .. } => text }
+}
+
+test "bad renames" {
+    assert refused(b"a").contains("one colon")
+    assert refused(b"a/:b").contains("ends with a slash")
+    assert refused(b"/a:b").contains("begin with a '/'")
+    assert refused(b"a/../b:c").contains("Invalid path component '..'")
+    assert refused(b"a/:") == ""
+}
+
+priv fn text_after(rules: [u8], data: [u8]) -> str fails { Stop } {
+    match TextRules.parse(rules)?.apply(data)? { .Some(out) => std.text.from_utf8_lossy(out), .None => "(same)" }
+}
+
+test "text rules" {
+    assert text_after(b"secret\nfoo==>bar\n", b"my secret foo foo")? == "my ***REMOVED*** bar bar"
+    assert text_after(b"foo==>secret\nsecret==>x\n", b"foo")? == "x"
+    assert text_after(b"regex:(\\d+)-(\\d+)==>\\2-\\1\nliteral:regex:==>r\n", b"1-22 regex:")? == "22-1 r"
+    assert text_after(b"glob:key=*\n", b"a key=abc\nb")? == "a ***REMOVED***\nb"
+    assert text_after(b"a==>b==>c\n", b"a==>b")? == "c"
+    assert text_after(b"\nzz\n", b"a")? == "(same)"
+}

@@ -1,0 +1,184 @@
+/// The repository we work on, and whether it is safe to rewrite.
+namespace filterrepo
+
+pub struct Repo {
+    /// Where git runs. Empty means the current directory.
+    pub dir: str
+    /// As git names it, such as `.git`.
+    pub git_dir: str
+    pub absolute_git_dir: str
+    pub bare: bool
+    pub config: Map<str, str>
+    pub refs: Map<Vec<u8>, Oid>
+}
+
+pub fn Repo.open(dir: str) -> Repo needs { Sys } fails { Stop } {
+    let answer = git_line(dir, ["rev-parse", "--is-bare-repository", "--git-dir", "--absolute-git-dir"])?.lines()
+    if answer.len() != 3 { fail Stop.error("unexpected answer from 'git rev-parse'") }
+    let config: Map<str, str> = Map.new()
+    let raw = git_output(dir, ["config", "--list", "--null"])?
+    let items = Pieces { data: raw, mark: 0 }
+    while items.next() is .Some(item) {
+        let end = std.bytes.find_byte(item, 0, item.len, '\n')
+        let value = if end < item.len { std.text.from_utf8_lossy(item[end + 1..]) } else { "" }
+        config.insert(std.text.from_utf8_lossy(item[..end]), value)
+    }
+    Repo {
+        dir: dir.clone(), git_dir: answer[1].clone(), absolute_git_dir: answer[2].clone(), bare: answer[0] == "true",
+        config, refs: read_refs(dir)?,
+    }
+}
+
+/// A file in our own folder inside the git directory.
+pub fn Repo.file(r: Repo, name: str) -> str { "${r.absolute_git_dir}/filter-repo/$name" }
+
+pub fn Repo.make_folder(r: Repo) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.make_dir_all("${r.absolute_git_dir}/filter-repo")? } catch { e => fail Stop.io("cannot create the filter-repo folder", e) }
+}
+
+fn Repo.setting(r: Repo, name: str) -> str { r.config.lookup_str(name) ?? "" }
+
+fn Repo.not_fresh(r: Repo, reason: str) -> Stop needs { std.sys.Fs } {
+    let url = r.setting("remote.origin.url")
+    let local = url != "" && (try { std.sys.Fs.stat(in_dir(r.dir, url))?.kind == .Dir } catch { _ => false })
+    let note = if local { "Note: when cloning local repositories, you need to pass\n      --no-local to git clone to avoid this issue.\n" } else { "" }
+    Stop {
+        text: "Aborting: Refusing to destructively overwrite repo history since\nthis does not look like a fresh clone.\n  ($reason)\n${note}Please operate on a fresh clone instead.  If you want to proceed\nanyway, use --force.",
+    }
+}
+
+fn Repo.remotes(r: Repo) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in r.config.keys_view() {
+        if !key.starts_with("remote.") { continue }
+        let end = std.bytes.rfind_byte(key, '.') ?? 0
+        if end <= 7 { continue }
+        let name = key[7..end].clone()
+        if !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+/// Loose objects are fine if they are only the ones `git replace` made.
+fn Repo.only_replacements_loose(r: Repo) -> bool needs { std.sys.Fs } {
+    let known: Set<Oid> = Set.new()
+    r.refs.for_each { name, oid => if std.bytes.starts_with(name, b"refs/replace/") { let _ = known.insert(oid) } }
+    let root = "${r.absolute_git_dir}/objects"
+    for d in std.sys.Fs.list(root) ?? [] {
+        if d.name.len() != 2 { continue }
+        for f in std.sys.Fs.list("$root/${d.name}") ?? [] {
+            if Oid.parse("${d.name}${f.name}") is .Some(oid) && !known.contains(oid) { return false }
+        }
+    }
+    true
+}
+
+/// The first reflog with more than one entry, or an empty string.
+fn long_reflog(root: str, below: str) -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("$root$below") ?? [] {
+        let name = "$below/${e.name}"
+        if e.kind == .Dir {
+            let found = long_reflog(root, name)
+            if found != "" { return found }
+        } else {
+            let text = std.sys.Fs.read("$root$name") ?? []
+            if std.bytes.count_byte(text, '\n') > 1 { return name[1..].clone() }
+        }
+    }
+    ""
+}
+
+/// Fails unless this looks like a fresh clone, where nothing can be lost.
+pub fn Repo.check_fresh(r: Repo) needs { Sys } fails { Stop } {
+    if r.bare && r.git_dir != "." { fail r.not_fresh("GIT_DIR must be .") }
+    if !r.bare && r.git_dir != ".git" { fail r.not_fresh("GIT_DIR must be .git") }
+
+    if r.setting("core.ignorecase") == "true" {
+        let seen: Map<Vec<u8>, Vec<u8>> = Map.new()
+        let clash = ""
+        for name in r.refs.keys_view() {
+            let small: Vec<u8> = []
+            for c in name { small.push(lower(c)) }
+            if seen.get_cloned(small) is .Some(other) {
+                clash.push("    ${printable(other)}, ${printable(name)}\n")
+            } else {
+                seen.insert(small, name.clone())
+            }
+        }
+        if clash != "" {
+            fail Stop { text: "Aborting: Cannot rewrite history on a case insensitive\nfilesystem since you have refs that differ in case only:\n$clash" }
+        }
+    }
+
+    let packs: u64 = 0
+    let loose: u64 = 0
+    for line in git_line(r.dir, ["count-objects", "-v"])?.lines() {
+        if line.starts_with("count: ") { loose = std.num.parse_u64(line[7..].clone()) ?? 0 }
+        if line.starts_with("packs: ") { packs = std.num.parse_u64(line[7..].clone()) ?? 0 }
+    }
+    if packs > 1 || loose >= 100 || (packs == 1 && loose > 0 && !r.only_replacements_loose()) {
+        fail r.not_fresh("expected freshly packed repo")
+    }
+    let remotes = r.remotes()
+    if !(remotes.len() == 1 && remotes[0] == "origin") && !(packs == 0 && remotes.len() == 0) {
+        fail r.not_fresh("expected one remote, origin")
+    }
+    let log = long_reflog("${r.absolute_git_dir}/logs", "")
+    if log != "" { fail r.not_fresh("expected at most one entry in the reflog for $log") }
+    if r.refs.contains(std.bytes.of_str("refs/stash")) { fail r.not_fresh("has stashed changes") }
+    if r.bare { return }
+
+    if git_code(r.dir, ["diff", "--staged", "--quiet"])? != 0 { fail r.not_fresh("you have uncommitted changes") }
+    if git_code(r.dir, ["diff", "--quiet"])? != 0 { fail r.not_fresh("you have unstaged changes") }
+    if !git_output(r.dir, ["ls-files", "-o"])?.is_empty() { fail r.not_fresh("you have untracked changes") }
+    let heads = b"refs/heads/"
+    for i in 0..r.refs.len() {
+        let name = r.refs.keys_view()[i].view_of()
+        if !std.bytes.starts_with(name, heads) { continue }
+        let theirs = std.bytes.of_str("refs/remotes/origin/")
+        for c in name[heads.len..] { theirs.push(c) }
+        let .Some(oid) = r.refs.get_cloned(theirs) else {
+            fail r.not_fresh("${printable(name)} exists, but ${printable(theirs)} not found")
+        }
+        if oid != r.refs.values_view()[i] { fail r.not_fresh("${printable(name)} does not match ${printable(theirs)}") }
+    }
+    if git_line(r.dir, ["worktree", "list"])?.lines().len() > 1 { fail r.not_fresh("you have multiple worktrees") }
+}
+
+/// A clone keeps the other side's branches under `refs/remotes/origin/`. They become our
+/// branches, and the remote goes, since the new history does not belong there.
+pub fn Repo.adopt_origin(mut r: Repo) needs { Sys } fails { Stop } {
+    let orders = std.bytes.Bytes.new()
+    let prefix = b"refs/remotes/origin/"
+    for name in r.refs.keys() {
+        if !std.bytes.starts_with(name, prefix) { continue }
+        let oid = r.refs.remove(name) ?? NO_OID
+        if !std.bytes.eq(name, b"refs/remotes/origin/HEAD") {
+            let ours = std.bytes.of_str("refs/heads/")
+            for c in name.view_of()[prefix.len..] { ours.push(c) }
+            if !r.refs.contains(ours) {
+                orders.push_str("create ")
+                orders.push_bytes(ours)
+                orders.push_byte(' ')
+                oid.write(mut orders)
+                orders.push_byte('\n')
+                r.refs.insert(ours, oid)
+            }
+        }
+        orders.push_str("delete ")
+        orders.push_bytes(name)
+        orders.push_byte(' ')
+        oid.write(mut orders)
+        orders.push_byte('\n')
+    }
+    r.change_refs(orders)?
+    if !r.config.contains_str("remote.origin.url") { return }
+    say("NOTICE: Removing 'origin' remote; the new history does not belong there.\n        (was ${r.setting("remote.origin.url")})\n")
+    let _ = git_code(r.dir, ["remote", "rm", "origin"])?
+}
+
+/// Runs orders for `git update-ref`, all or none.
+pub fn Repo.change_refs(r: Repo, orders: [u8]) needs { Sys } fails { Stop } {
+    if orders.len == 0 { return }
+    if git_feed(r.dir, ["update-ref", "--no-deref", "--stdin"], orders)? != 0 { fail Stop { text: "git update-ref failed; see above" } }
+}

@@ -1,0 +1,165 @@
+/// The commits seen so far, before and after filtering.
+namespace filterrepo
+
+/// "No commit". Real commits count from 1.
+pub const NONE: u32 = 0
+
+/// A commit or an annotated tag.
+@derive(Copy)
+pub struct Node {
+    pub old: Oid
+    /// Zero until we learn it from fast-import.
+    pub new: Oid = NO_OID
+    /// Its number in the streams, or 0 for a commit outside the exported range.
+    pub mark: u32 = 0
+    /// What stands in for it now: itself, its nearest kept ancestor, or `NONE`.
+    pub target: u32 = NONE
+    /// Went through the filter, so it belongs in the commit map.
+    pub filtered: bool = false
+    pub skipped: bool = false
+    priv depth: u32 = 1
+    priv old_depth: u32 = 1
+    /// The new parents and then the old ones, in `History.links`.
+    priv links: u32 = 0
+    priv parents: u32 = 0
+    priv old_parents: u32 = 0
+    /// The previous commit whose name starts with the same seven digits.
+    priv same_short: u32 = NONE
+    priv seen: u32 = 0
+}
+
+pub struct History {
+    pub nodes: Vec<Node>
+    priv links: Vec<u32> = []
+    priv by_mark: Vec<u32> = []
+    priv outside: Map<Oid, u32> = Map.new()
+    priv short: Map<u32, u32> = Map.new()
+    /// How many nodes `short` covers.
+    priv indexed: u64 = 1
+    priv searches: u32 = 0
+}
+
+pub fn History.new() -> History { History { nodes: [Node { old: NO_OID }] } }
+
+/// Adds a commit or tag that stands for itself until we decide otherwise.
+pub fn History.add(mut h: History, mark: u32, old: Oid) -> u32 {
+    let id = h.nodes.len().to_u32()
+    h.nodes.push(Node { old, mark, target: id })
+    while h.by_mark.len() <= mark { h.by_mark.push(NONE) }
+    h.by_mark[mark.to_u64()] = id
+    id
+}
+
+pub fn History.outside(mut h: History, oid: Oid) -> u32 {
+    if h.outside.index_of_opt(oid) is .Some(i) { return h.outside.values_view()[i] }
+    let id = h.nodes.len().to_u32()
+    h.nodes.push(Node { old: oid, new: oid, target: id })
+    h.outside.insert(oid, id)
+    id
+}
+
+pub fn History.of_mark(h: History, mark: u32) -> u32 {
+    if mark < h.by_mark.len() { h.by_mark[mark.to_u64()] } else { NONE }
+}
+
+pub fn History.node(h: History, id: u32) -> Node { h.nodes[id.to_u64()] }
+
+pub fn History.set_parents(mut h: History, id: u32, parents: [u32], old_parents: [u32]) {
+    let n = h.nodes[id.to_u64()]
+    n.links = h.links.len().to_u32()
+    n.parents = parents.len.to_u32()
+    n.old_parents = old_parents.len.to_u32()
+    for p in parents {
+        h.links.push(p)
+        n.depth = std.num.max(n.depth, h.nodes[p.to_u64()].depth + 1)
+    }
+    for p in old_parents {
+        h.links.push(p)
+        n.old_depth = std.num.max(n.old_depth, h.nodes[p.to_u64()].old_depth + 1)
+    }
+    h.nodes[id.to_u64()] = n
+}
+
+pub fn History.old_parents(h: History, id: u32) -> [u32] {
+    let n = h.nodes[id.to_u64()]
+    let from = (n.links + n.parents).to_u64()
+    h.links.view_of()[from..from + n.old_parents.to_u64()]
+}
+
+/// Whether `a` is `b` or one of its ancestors, in the old history or in the new one.
+pub fn History.is_ancestor(mut h: History, a: u32, b: u32, old: bool) -> bool {
+    h.searches += 1
+    let mine = h.searches
+    let floor = if old { h.nodes[a.to_u64()].old_depth } else { h.nodes[a.to_u64()].depth }
+    let todo: Vec<u32> = [b]
+    while todo.len() > 0 {
+        let id = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if id == a { return true }
+        let n = h.nodes[id.to_u64()]
+        if n.seen == mine { continue }
+        h.nodes[id.to_u64()].seen = mine
+        if (if old { n.old_depth } else { n.depth }) <= floor { continue }
+        let from = if old { n.links + n.parents } else { n.links }
+        let count = if old { n.old_parents } else { n.parents }
+        for i in from..from + count { if h.links[i.to_u64()] != NONE { todo.push(h.links[i.to_u64()]) } }
+    }
+    false
+}
+
+/// The one kept commit whose old name starts with `digits` (seven or more), or `NONE`.
+pub fn History.find(mut h: History, digits: [u8]) -> u32 {
+    while h.indexed < h.nodes.len() {
+        let id = h.indexed
+        h.indexed += 1
+        if !h.nodes[id].filtered { continue }
+        let key = h.nodes[id].old.short()
+        h.nodes[id].same_short = h.short.get_cloned(key) ?? NONE
+        h.short.insert(key, id.to_u32())
+    }
+    let key: u32 = 0
+    for i in 0..7u64 { key = (key << 4) | hex_digit(digits[i]).to_u32() }
+    let at = h.short.get_cloned(key) ?? NONE
+    let found = NONE
+    while at != NONE {
+        if !h.nodes[at.to_u64()].skipped && h.nodes[at.to_u64()].old.starts_with(digits) {
+            if found != NONE { return NONE }
+            found = at
+        }
+        at = h.nodes[at.to_u64()].same_short
+    }
+    found
+}
+
+priv fn name_of(n: u64) -> Oid { Oid { a: n << 36, b: 0, c: n.to_u32() } }
+
+test "ancestors in both histories" {
+    let h = History.new()
+    for i in 1..=4u32 { let _ = h.add(i, name_of(i.to_u64())) }
+    h.set_parents(1, [], [])
+    h.set_parents(2, [1], [1])
+    // 3 was a child of 2 and is now a child of 1.
+    h.set_parents(3, [1], [2])
+    h.set_parents(4, [3, 2], [3])
+    assert h.is_ancestor(1, 4, false)
+    assert h.is_ancestor(2, 3, true)
+    assert !h.is_ancestor(2, 3, false)
+    assert h.is_ancestor(3, 3, false)
+    assert !h.is_ancestor(4, 1, true)
+    assert h.old_parents(4).len == 1
+}
+
+test "short names" {
+    let h = History.new()
+    let a = h.add(1, name_of(1))
+    let b = h.add(2, name_of(2))
+    h.nodes[a.to_u64()].filtered = true
+    h.nodes[b.to_u64()].filtered = true
+    h.nodes[b.to_u64()].skipped = true
+    assert h.find(b"0000001") == a
+    assert h.find(b"0000002") == NONE
+    let c = h.add(3, Oid { a: 1 << 36, b: 0, c: 9 })
+    h.nodes[c.to_u64()].filtered = true
+    assert h.find(b"0000001") == NONE
+    assert h.find(b"0000001000000000000000000000000000000009") == c
+}

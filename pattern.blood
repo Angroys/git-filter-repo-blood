@@ -1,0 +1,272 @@
+/// Globs and regular expressions, following the rules of Python's `fnmatch` and `re` on bytes.
+namespace filterrepo
+
+/// The end of the bracket expression that starts at `at`, or 0 if it never closes.
+fn bracket_end(glob: [u8], at: u64) -> u64 {
+    let j = at + 1
+    if j < glob.len && glob[j] == '!' { j += 1 }
+    if j < glob.len && glob[j] == ']' { j += 1 }
+    while j < glob.len && glob[j] != ']' { j += 1 }
+    if j < glob.len { j } else { 0 }
+}
+
+/// Whether `c` is in a set such as `a-z_` or `!0-9`.
+fn in_set(set: [u8], c: u8) -> bool {
+    let negated = set.len > 0 && set[0] == '!'
+    let i: u64 = if negated { 1 } else { 0 }
+    let found = false
+    while i < set.len {
+        if i + 2 < set.len && set[i + 1] == '-' {
+            if set[i] <= c && c <= set[i + 2] { found = true }
+            i += 3
+        } else {
+            if set[i] == c { found = true }
+            i += 1
+        }
+    }
+    found != negated
+}
+
+/// `*` also matches slashes, as in the original.
+pub fn glob_matches(glob: [u8], name: [u8]) -> bool {
+    let g: u64 = 0
+    let n: u64 = 0
+    // Where to resume after the last `*`.
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while true {
+        if g < glob.len && glob[g] == '*' {
+            g += 1
+            star = .Some(g)
+            resume = n
+            continue
+        }
+        if n == name.len && g == glob.len { return true }
+        if n < name.len && g < glob.len {
+            let end = if glob[g] == '[' { bracket_end(glob, g) } else { 0 }
+            let ok = if end > 0 { in_set(glob[g + 1..end], name[n]) } else { glob[g] == '?' || glob[g] == name[n] }
+            if ok {
+                g = if end > 0 { end + 1 } else { g + 1 }
+                n += 1
+                continue
+            }
+        }
+        let .Some(back) = star else { return false }
+        if resume >= name.len { return false }
+        resume += 1
+        n = resume
+        g = back
+    }
+    false
+}
+
+fn push_literal(mut out: std.bytes.Bytes, c: u8) {
+    if c < 128 && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && c != '_' && c > 32 {
+        out.push_byte('\\')
+    }
+    out.push_byte(c)
+}
+
+/// The regular expression for a `glob:` line of a replacement file. There, `*` and `?` stop at the
+/// end of a line, and only the last `*` is greedy.
+pub fn glob_to_regex(glob: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let stars: u64 = 0
+    for i in 0..glob.len { if glob[i] == '*' && (i == 0 || glob[i - 1] != '*') { stars += 1 } }
+    let i: u64 = 0
+    let open = false
+    while i < glob.len {
+        let c = glob[i]
+        i += 1
+        if c == '*' {
+            while i < glob.len && glob[i] == '*' { i += 1 }
+            if open { out.push_byte(')') }
+            stars -= 1
+            open = stars > 0
+            out.push_str(if open { "(?>.*?" } else { ".*" })
+        } else if c == '?' {
+            out.push_byte('.')
+        } else if c == '[' && bracket_end(glob, i - 1) > 0 {
+            let end = bracket_end(glob, i - 1)
+            out.push_byte('[')
+            if glob[i] == '!' {
+                out.push_byte('^')
+                i += 1
+            }
+            while i < end {
+                if glob[i] == '-' { out.push_byte('-') } else { push_literal(mut out, glob[i]) }
+                i += 1
+            }
+            out.push_byte(']')
+            i = end + 1
+        } else {
+            push_literal(mut out, c)
+        }
+    }
+    if open { out.push_byte(')') }
+    out
+}
+
+/// A piece of a replacement: fixed text, or the number of a group.
+enum Part {
+    Text { bytes: Vec<u8> }
+    Group { index: u64 }
+}
+
+/// A regular expression and what to put in place of its matches.
+pub struct Regex {
+    priv matcher: regex.PcreMatcher
+    priv parts: Vec<Part>
+}
+
+/// Python spells the end of the text `\Z`; the engine spells it `\z`.
+fn adapt(pattern: [u8]) -> std.bytes.Bytes {
+    // Python matches bytes here, so `.` and classes must not look for characters.
+    let out = std.bytes.Bytes.new()
+    out.push_str("(?-u)")
+    let i: u64 = 0
+    while i < pattern.len {
+        out.push_byte(pattern[i])
+        i += 1
+        if pattern[i - 1] == '\\' && i < pattern.len {
+            out.push_byte(if pattern[i] == 'Z' { 'z' } else { pattern[i] })
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn Regex.compile(pattern: [u8], replacement: [u8]) -> Regex fails { Stop } {
+    let shown = printable(pattern)
+    let text = try { adapt(pattern).to_str()? } catch { _ => fail Stop.error("the regular expression '$shown' is not UTF-8") }
+    let matcher = try { regex.compile_pcre(text)? } catch {
+        regex.Refused { why, .. } => fail Stop.error("cannot use the regular expression '$shown': $why")
+    }
+    let parts = template(matcher, replacement)?
+    Regex { matcher, parts }
+}
+
+fn flush(mut parts: Vec<Part>, mut text: Vec<u8>) {
+    if text.len() > 0 { parts.push(.Text(std.mem.take(mut text))) }
+}
+
+/// Reads a replacement with Python's escapes: `\1`, `\g<1>`, `\g<name>`, `\n`, `\\`.
+fn template(m: regex.PcreMatcher, s: [u8]) -> Vec<Part> fails { Stop } {
+    let bad = Stop.error("bad escape in the replacement '${printable(s)}'")
+    let parts: Vec<Part> = []
+    let text: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c != '\\' { text.push(c); continue }
+        if i == s.len { fail bad }
+        let e = s[i]
+        i += 1
+        if e == 'g' {
+            let end = std.bytes.find_byte(s, i, s.len, '>')
+            if i >= s.len || s[i] != '<' || end == s.len { fail bad }
+            let name = std.text.from_utf8_lossy(s[i + 1..end])
+            i = end + 1
+            let index = std.num.parse_u64(name) ?? match m.capture_index(name) { .Some(n) => n.to_u64(), .None => std.u64.MAX }
+            if index >= groups(m) { fail bad }
+            flush(mut parts, mut text)
+            parts.push(.Group(index))
+        } else if e >= '1' && e <= '9' {
+            let index = (e - '0').to_u64()
+            if i < s.len && s[i] >= '0' && s[i] <= '9' {
+                index = index * 10 + (s[i] - '0').to_u64()
+                i += 1
+            }
+            if index >= groups(m) { fail bad }
+            flush(mut parts, mut text)
+            parts.push(.Group(index))
+        } else {
+            let plain: u8 = match e { 'n' => 10, 't' => 9, 'r' => 13, 'a' => 7, 'b' => 8, 'f' => 12, 'v' => 11, '0' => 0, '\\' => '\\', _ => 255 }
+            if plain == 255 {
+                // Python refuses unknown escapes of letters and keeps the others.
+                if (e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') { fail bad }
+                text.push('\\')
+                plain = e
+            }
+            text.push(plain)
+        }
+    }
+    flush(mut parts, mut text)
+    parts
+}
+
+fn groups(m: regex.PcreMatcher) -> u64 { m.capture_names().len + 1 }
+
+pub fn Regex.is_match(r: Regex, data: [u8]) -> bool { r.matcher.is_match(data) }
+
+/// Replaces every match. Answers `.None` if there is none.
+pub fn Regex.replace(r: Regex, data: [u8]) -> Option<std.bytes.Bytes> fails { Stop } {
+    let scratch = r.matcher.scratch()
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let copied: u64 = 0
+    let any = false
+    while at <= data.len {
+        let hit = try { r.matcher.try_captures_at_scratch(data, at, mut scratch)? } catch {
+            _ => fail Stop.error("a regular expression took too long on one file")
+        }
+        let .Some(caps) = hit else { break }
+        let .Some(whole) = caps[0] else { break }
+        if !any { out.reserve(data.len) }
+        any = true
+        out.push_bytes(data[copied..whole.lo])
+        for p in r.parts {
+            match p {
+                .Text(bytes) => out.push_bytes(bytes)
+                .Group(index) => if caps[index] is .Some(g) { out.push_bytes(data[g.lo..g.hi]) }
+            }
+        }
+        copied = whole.hi
+        at = if whole.hi > whole.lo { whole.hi } else { whole.hi + 1 }
+    }
+    if !any { return .None }
+    out.push_bytes(data[copied..])
+    .Some(out)
+}
+
+test "globs" {
+    assert glob_matches(b"*.txt", b"a/b.txt")
+    assert !glob_matches(b"*.txt", b"a/b.txt2")
+    assert glob_matches(b"src/*/x", b"src/a/b/x")
+    assert glob_matches(b"?[a-c][!0-9]", b"xbz")
+    assert !glob_matches(b"?[a-c][!0-9]", b"xb7")
+    assert glob_matches(b"[]]", b"]")
+    assert glob_matches(b"[a", b"[a")
+    assert glob_matches(b"**", b"")
+    assert !glob_matches(b"", b"a")
+    assert glob_matches(b"a*b*c", b"a1b2b3c")
+}
+
+priv fn replaced(pattern: [u8], replacement: [u8], data: [u8]) -> str {
+    try {
+        let r = Regex.compile(pattern, replacement)?
+        match r.replace(data)? { .Some(out) => std.text.from_utf8_lossy(out), .None => "none" }
+    } catch { Stop { text, .. } => text }
+}
+
+test "regular expressions" {
+    assert replaced(b"pass(word)?=(\\w+)", b"\\g<1>:\\2!", b"password=abc pass=x") == "word:abc! :x!"
+    assert replaced(b"(?P<k>a)(?P=k)", b"<\\g<k>>", b"aa a aa") == "<a> a <a>"
+    assert replaced(b"x*", b"-", b"abxd") == "-a-b--d-"
+    assert replaced(b"b\\Z", b"!", b"b b") == "b !"
+    assert replaced(b"b$", b"!", b"b\nb\n") == "b\n!\n"
+    assert replaced(b"zz", b"!", b"b") == "none"
+    assert replaced(b"a", b"\\q", b"b") == "Error: bad escape in the replacement '\\q'"
+    assert replaced(b"a", b"\\2", b"b") == "Error: bad escape in the replacement '\\2'"
+    assert replaced(b"a.c", b"!", [97, 0xff, 99]) == "!"
+    assert replaced(b"(?i)KEY", b"!", b"key Key") == "! !"
+    assert replaced(b"(?<=x)y", b"!", b"xy y") == "x! y"
+    assert replaced(b"(?m)^b", b"!", b"b\nb") == "!\n!"
+}
+
+test "globs in replacement files" {
+    assert replaced(glob_to_regex(b"p*s=*"), b"!", b"a pass=1 2\npss=\nx") == "a !\n!\nx"
+    assert replaced(glob_to_regex(b"a?[!x-z]"), b"!", b"abc abz") == "! abz"
+    assert replaced(glob_to_regex(b"a.b"), b"!", b"a.b axb") == "! axb"
+}

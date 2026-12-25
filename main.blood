@@ -1,0 +1,75 @@
+/// Rewrites the history of a git repository: drops, moves and edits files in every commit.
+namespace filterrepo
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = "Usage: git-filter-repo-blood [options]
+
+Rewrites the history of the git repository in the current folder.
+Work on a fresh clone: old history is deleted.
+
+Look before you filter:
+  --analyze                 write reports on what takes up space
+  --report-dir DIR          where to write them (.git/filter-repo/analysis)
+  --dry-run                 change nothing; save the streams for comparison
+
+Choose paths (what you name is kept):
+  --path PATH               a file or a directory
+  --path-glob GLOB          a glob; * also matches slashes
+  --path-regex REGEX        a regular expression
+  --invert-paths            drop what you named instead
+  --use-base-name           compare with the last part of each path
+  --paths-from-file FILE    one per line, with glob:, regex: and OLD==>NEW
+
+Move paths:
+  --path-rename OLD:NEW     rename a file or directory
+  --subdirectory-filter DIR     keep only DIR and make it the root
+  --to-subdirectory-filter DIR  move everything into DIR
+
+Change contents:
+  --replace-text FILE       lines of [literal:|glob:|regex:]OLD[==>NEW]
+  --strip-blobs-bigger-than N   drop files over N bytes (K, M or G)
+  --strip-blobs-with-ids FILE   drop files with these object names
+
+Change commits, tags and people:
+  --replace-message FILE    like --replace-text, for messages
+  --tag-rename OLD:NEW      change the start of tag names
+  --mailmap FILE            new names and emails
+  --use-mailmap             the same, from .mailmap
+  --preserve-commit-hashes  do not update commit names in messages
+  --preserve-commit-encoding    do not convert messages to UTF-8
+
+Tune:
+  --prune-empty auto|always|never       drop commits that became empty
+  --prune-degenerate auto|always|never  simplify merges
+  --no-ff                   keep merges that --no-ff made
+  --replace-refs KIND       delete-no-add, delete-and-add, update-no-add,
+                            update-or-add, update-and-add or old-default
+  --refs REF...             only these refs; implies --partial
+  --partial                 keep old refs, the remote and old objects
+  --date-order              order commits by date
+  --no-gc                   do not repack
+  --force, -f               run even if this is not a fresh clone
+  --quiet                   less output
+  --version, --help, -h
+"
+
+fn warn(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_err_bytes(text) ?? () }
+
+pub fn main() -> u8 needs { Sys } {
+    let words: Vec<std.bytes.Bytes> = []
+    while std.sys.Env.arg_bytes(words.len()) is .Some(word) { words.push(move word) }
+    try {
+        match move parse_options(words, "")? {
+            .Help => say(HELP)
+            .Version => say("git-filter-repo-blood $VERSION\n")
+            .Run(options) => if options.analyze { analyze(options, "")? } else { rewrite(move options, "")? }
+        }
+        0
+    } catch {
+        Stop { text, code } => {
+            warn("$text\n")
+            code
+        }
+    }
+}

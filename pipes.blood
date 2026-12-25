@@ -1,0 +1,191 @@
+/// The streams from `git fast-export` and to `git fast-import`.
+namespace filterrepo
+
+const FLUSH_SIZE: u64 = 131_072
+
+/// A line or a block, as its place in the source's buffer. It stays valid until the next
+/// [[Source.release]].
+@derive(Copy)
+pub struct Spot {
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// What fast-export writes.
+pub linear struct Source {
+    priv child: std.sys.ReadPipeChild
+    priv buf: std.bytes.Bytes
+    priv at: u64
+    /// If set, everything read is also added to this file.
+    priv copy: str
+}
+
+pub fn Source.open(move a: Argv, dir: str, copy: str) -> Source needs { std.sys.Process } fails { Stop } {
+    let child = try { std.sys.spawn_stdout_raw(a.raw(dir), child_streams(.Null, .Inherit))? } catch {
+        e => fail Stop.io("cannot run git", e)
+    }
+    Source { child, buf: std.bytes.Bytes.new(), at: 0, copy: copy.clone() }
+}
+
+pub fn append_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+fn Source.more(mut s: Source) -> bool needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    try {
+        let had = s.buf.len()
+        let n = s.child.read_some(mut s.buf)?
+        if n > 0 && s.copy.len() > 0 { append_file(s.copy, s.buf.view_of()[had..])? }
+        n > 0
+    } catch { e => fail Stop.io("cannot read from git", e) }
+}
+
+/// Forgets everything read so far.
+pub fn Source.release(mut s: Source) {
+    if s.at == s.buf.len() {
+        s.buf.clear()
+        s.at = 0
+    } else if s.at > s.buf.len() / 2 {
+        s.buf.consume(s.at)
+        s.at = 0
+    }
+}
+
+/// The next line, without its end. `.None` at the end of the stream.
+pub fn Source.line(mut s: Source) -> Option<Spot> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let from = s.at
+    let seen = from
+    while true {
+        let end = std.bytes.find_byte(s.buf, seen, s.buf.len(), '\n')
+        if end < s.buf.len() {
+            s.at = end + 1
+            return .Some(Spot { from, to: end })
+        }
+        seen = end
+        if !s.more()? {
+            if from == s.buf.len() { return .None }
+            fail Stop.error("git fast-export stopped in the middle of a line")
+        }
+    }
+    .None
+}
+
+/// The next `size` bytes.
+pub fn Source.block(mut s: Source, size: u64) -> Spot needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let from = s.at
+    let to = from + size
+    if to > s.buf.len() { s.buf.reserve(to - s.buf.len()) }
+    while s.buf.len() < to {
+        if !s.more()? { fail Stop.error("git fast-export stopped in the middle of a file") }
+    }
+    s.at = to
+    Spot { from, to }
+}
+
+/// Goes back to the start of a line.
+pub fn Source.back(mut s: Source, line: Spot) { s.at = line.from }
+
+pub fn Source.view(s: Source, spot: Spot) -> [u8] { s.buf.view_of()[spot.from..spot.to] }
+
+/// Waits for git to end and answers its exit code.
+pub fn Source.close(move s: Source) -> u8 needs { std.sys.Process } {
+    let Source { child, .. } = move s
+    exit_code(child.close() ?? .Unknown)
+}
+
+pub fn Source.abort(move s: Source) needs { std.sys.Process } {
+    let Source { child, .. } = move s
+    child.abort()
+}
+
+/// Two-way talks with fast-import and with a diff-tree for merges, each started when needed.
+pub linear struct Pipes {
+    priv importer: Vec<std.sys.IoChild>
+    priv differ: Vec<std.sys.IoChild>
+    pub out: std.bytes.Bytes
+    priv reply: std.bytes.Bytes
+    /// In a dry run, where the filtered stream goes instead.
+    priv dry: str
+    priv dir: str
+}
+
+fn start_git(dir: str, args: [str]) -> std.sys.IoChild needs { std.sys.Process } fails { Stop } {
+    let c = std.sys.command("git")
+    c.args = args.to_vec()
+    c.cwd = dir.clone()
+    try { std.sys.spawn_io(c, child_streams(.Pipe, .Capture))? } catch { e => fail Stop.io("cannot run git", e) }
+}
+
+/// With an empty `args`, output goes to the file `dry`.
+pub fn Pipes.open(dir: str, args: [str], dry: str) -> Pipes needs { std.sys.Process } fails { Stop } {
+    let importer: Vec<std.sys.IoChild> = if args.len > 0 { [start_git(dir, args)?] } else { [] }
+    Pipes { importer, differ: [], out: std.bytes.Bytes.new(), reply: std.bytes.Bytes.new(), dry: dry.clone(), dir: dir.clone() }
+}
+
+pub fn Pipes.is_dry(p: Pipes) -> bool { p.importer.len() == 0 }
+
+pub fn Pipes.flush(mut p: Pipes) needs { std.sys.Fs } fails { Stop } {
+    try {
+        if p.importer.len() > 0 { p.importer[0].write_all(p.out)? } else { append_file(p.dry, p.out)? }
+    } catch { e => fail Stop.io("cannot write to git fast-import", e) }
+    p.out.clear()
+}
+
+pub fn Pipes.flush_if_full(mut p: Pipes) needs { std.sys.Fs } fails { Stop } {
+    if p.out.len() >= FLUSH_SIZE { p.flush()? }
+}
+
+/// Sends what is waiting and reads a one-line answer, without its end.
+pub fn Pipes.ask(mut p: Pipes) -> [u8] needs { std.sys.Fs } fails { Stop } {
+    p.flush()?
+    p.reply.clear()
+    while !std.bytes.ends_with(p.reply, b"\n") {
+        let n = try { p.importer[0].read_stdout_some(mut p.reply)? } catch { e => fail Stop.io("cannot read from git fast-import", e) }
+        if n == 0 { fail Stop.error("git fast-import stopped; see above") }
+    }
+    p.reply.view_of()[..p.reply.len() - 1]
+}
+
+/// The raw, NUL-separated changes from one commit to another.
+pub fn Pipes.diff(mut p: Pipes, from: Oid, to: Oid) -> [u8] needs { std.sys.Process } fails { Stop } {
+    if p.differ.len() == 0 { p.differ.push(start_git(p.dir, ["diff-tree", "--stdin", "--no-commit-id", "-r", "-z"])?) }
+    let request = std.bytes.Bytes.new()
+    to.write(mut request)
+    request.push_byte(' ')
+    from.write(mut request)
+    // diff-tree repeats a line that is not an object name, and then flushes.
+    request.push_str("\nX\n")
+    p.reply.clear()
+    try {
+        p.differ[0].write_all(request)?
+        while !(std.bytes.ends_with(p.reply, b"\0X\n") || std.bytes.eq(p.reply, b"X\n")) {
+            if p.differ[0].read_stdout_some(mut p.reply)? == 0 { fail Stop.error("git diff-tree stopped; see above") }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail Stop.io("cannot talk to git diff-tree", std.sys.io(kind, path))
+        _ => ?
+    }
+    p.reply.view_of()[..p.reply.len() - 2]
+}
+
+fn stop_all(move kids: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move kids) { move kid => kid.abort() }
+}
+
+/// Waits for fast-import to finish and answers its exit code.
+pub fn Pipes.close(move p: Pipes) -> u8 needs { std.sys.Process } {
+    let Pipes { importer, differ, .. } = move p
+    stop_all(move differ)
+    let code: u8 = 0
+    Vec.drain_with(move importer) { move kid => code = exit_code(kid.close_exit() ?? .Unknown) }
+    code
+}
+
+/// Stops fast-import before it changes any ref.
+pub fn Pipes.abort(move p: Pipes) needs { std.sys.Process } {
+    let Pipes { importer, differ, .. } = move p
+    stop_all(move differ)
+    stop_all(move importer)
+}

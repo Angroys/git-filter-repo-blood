@@ -1,0 +1,693 @@
+/// Rewrites the fast-export stream on its way to fast-import.
+namespace filterrepo
+
+/// How the original describes "drop this ref" to fast-import.
+const DELETED: str = "0000000000000000000000000000000000000000"
+/// Not a path number.
+const DROPPED: u32 = 0xffff_ffff
+const UNKNOWN: u32 = 0xffff_fffe
+const PROGRESS_NS: u64 = 100_000_000
+
+/// One changed file in a commit.
+@derive(Copy)
+struct Change {
+    deleted: bool = false
+    path: u32
+    /// As written, such as 100644.
+    mode: u32 = 0
+    /// The blob, by mark or, if that is 0, by name.
+    mark: u32 = 0
+    oid: Oid = NO_OID
+}
+
+@derive(Copy, Eq)
+enum BlobState { Unknown, Same, Changed, Dropped }
+
+/// Which streams a ref was in.
+@derive(Copy)
+pub struct RefUse {
+    pub exported: bool = false
+    pub imported: bool = false
+}
+
+pub struct Filter {
+    pub options: Options
+    pub history: History
+    pub refs: Map<Vec<u8>, RefUse>
+    /// Merges that are now ordinary commits.
+    pub flattened: Vec<u32>
+    /// Object names in messages that lead nowhere now.
+    pub dangling: Set<Vec<u8>>
+    pub commits: u64
+    /// Whether file contents pass through us.
+    priv with_data: bool
+    priv blobs: Vec<BlobState>
+    priv blob_marks: Map<Oid, u32>
+    priv names: Names
+    /// The new number of each path.
+    priv renamed: Vec<u32>
+    /// Paths where one version was dropped or edited, so that the next one may change nothing.
+    priv touched: Vec<bool>
+    priv any_skipped: bool
+    priv can_collide: bool
+    /// The branch of the last commit, which `refs` already knows.
+    priv last_branch: Vec<u8>
+    priv shown_at: u64
+}
+
+pub fn Filter.new(move options: Options) -> Filter {
+    let with_data = options.text.is_some()
+    let can_collide = options.paths.has_renames()
+    Filter {
+        options, history: History.new(), refs: Map.new(), flattened: [], dangling: Set.new(), commits: 0,
+        with_data, blobs: [], blob_marks: Map.new(), names: Names.new(), renamed: [], touched: [],
+        any_skipped: false, can_collide, last_branch: [], shown_at: 0,
+    }
+}
+
+fn bad_stream(line: [u8]) -> Stop { Stop.error("Could not parse line: '${printable(line)}'") }
+
+fn need(mut s: Source) -> Spot needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    s.line()? ?? fail Stop.error("git fast-export stopped too early")
+}
+
+fn number(d: [u8]) -> u64 fails { Stop } {
+    let at: u64 = 0
+    let n = try { std.bytes.parse_u64(d, 10, mut at)? } catch { _ => fail bad_stream(d) }
+    if at != d.len { fail bad_stream(d) }
+    n
+}
+
+/// Reads `KEY VALUE` if the next line has that key.
+fn field(mut s: Source, key: str) -> Option<Spot> needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let .Some(line) = s.line()? else { return .None }
+    if !std.bytes.starts_with(s.view(line), key) {
+        s.back(line)
+        return .None
+    }
+    .Some(Spot { from: line.from + key.len(), to: line.to })
+}
+
+fn data(mut s: Source) -> Spot needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let .Some(size) = field(mut s, "data ")? else { fail bad_stream(s.view(need(mut s)?)) }
+    let n = number(s.view(size))?
+    let block = s.block(n)?
+    skip_blank(mut s)?
+    block
+}
+
+fn skip_blank(mut s: Source) needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let .Some(line) = s.line()? else { return }
+    if line.to > line.from { s.back(line) }
+}
+
+fn optional_mark(mut s: Source) -> u32 needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if field(mut s, "mark :")? is .Some(m) { number(s.view(m))?.to_u32() } else { 0 }
+}
+
+fn original_id(mut s: Source) -> Oid needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    let .Some(id) = field(mut s, "original-oid ")? else { return NO_OID }
+    Oid.parse(s.view(id)) ?? fail sha1_only()
+}
+
+/// Reads `:MARK` or an object name. Answers the old commit.
+fn Filter.reference(mut f: Filter, d: [u8]) -> u32 fails { Stop } {
+    if d.len > 0 && d[0] == ':' {
+        let mark = number(d[1..])?.to_u32()
+        let id = f.history.of_mark(mark)
+        if id != NONE { return id }
+        // A tag can name a blob.
+        id = f.history.add(mark, NO_OID)
+        if f.blob_state(mark) == .Dropped { f.history.nodes[id.to_u64()].target = NONE }
+        return id
+    }
+    f.history.outside(Oid.parse(d) ?? fail bad_stream(d))
+}
+
+fn push_reference(mut out: std.bytes.Bytes, n: Node) {
+    if n.mark == 0 { n.old.write(mut out) } else {
+        out.push_byte(':')
+        out.push_u64(n.mark.to_u64())
+    }
+}
+
+fn Filter.blob_state(f: Filter, mark: u32) -> BlobState { if mark < f.blobs.len() { f.blobs[mark.to_u64()] } else { .Unknown } }
+
+fn Filter.use_ref(mut f: Filter, name: [u8], imported: bool) {
+    if f.refs.index_of_slice_opt(name) is .Some(i) {
+        f.refs.with_value_mut(i) { mut u => if imported { u.imported = true } else { u.exported = true } }
+    } else {
+        f.refs.insert(name.to_vec(), RefUse { exported: !imported, imported })
+    }
+}
+
+fn Filter.new_ref(f: Filter, name: [u8]) -> Vec<u8> {
+    if f.options.tag_rename is .Some((old, new)) && std.bytes.starts_with(name, old) {
+        let out = new.clone()
+        for c in name[old.len()..] { out.push(c) }
+        return out
+    }
+    name.to_vec()
+}
+
+fn push_line(mut out: std.bytes.Bytes, key: str, value: [u8]) {
+    out.push_str(key)
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+
+fn push_data(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str("data ")
+    out.push_u64(bytes.len)
+    out.push_byte('\n')
+    out.push_bytes(bytes)
+}
+
+/// Filters the whole stream.
+pub fn Filter.run(mut f: Filter, mut s: Source, mut p: Pipes) needs { Sys } fails { Stop } {
+    while true {
+        s.release()
+        let .Some(line) = s.line()? else { break }
+        let v = s.view(line)
+        if v.len == 0 { continue }
+        if std.bytes.starts_with(v, b"commit ") {
+            f.commit(mut s, mut p, Spot { from: line.from + 7, to: line.to })?
+            f.show_progress()
+        } else if std.bytes.eq(v, b"blob") {
+            f.blob(mut s, mut p)?
+        } else if std.bytes.starts_with(v, b"reset ") {
+            f.reset(mut s, mut p, Spot { from: line.from + 6, to: line.to })?
+        } else if std.bytes.starts_with(v, b"tag ") {
+            f.tag(mut s, mut p, Spot { from: line.from + 4, to: line.to })?
+        } else if std.bytes.starts_with(v, b"feature ") || std.bytes.eq(v, b"done") {
+            push_line(mut p.out, "", v)
+        } else if !std.bytes.starts_with(v, b"progress ") {
+            fail bad_stream(v)
+        }
+        p.flush_if_full()?
+    }
+    if !f.options.quiet { say("\rParsed ${f.commits} commits\n") }
+    p.flush()?
+}
+
+fn Filter.show_progress(mut f: Filter) needs { Sys } {
+    f.commits += 1
+    if f.options.quiet || f.commits % 64 != 0 { return }
+    let now = std.sys.Clock.now()
+    if now - f.shown_at < PROGRESS_NS { return }
+    f.shown_at = now
+    say("\rParsed ${f.commits} commits")
+}
+
+fn Filter.blob(mut f: Filter, mut s: Source, mut p: Pipes) needs { Sys } fails { Stop } {
+    let mark = optional_mark(mut s)?
+    let id = original_id(mut s)?
+    let body = data(mut s)?
+    let bytes = s.view(body)
+    let state = BlobState.Same
+    let limit = f.options.max_blob_size
+    if (limit > 0 && bytes.len > limit) || f.options.strip.contains(id) {
+        state = .Dropped
+    } else {
+        push_line(mut p.out, "blob\nmark :", std.bytes.of_str("$mark"))
+        let new: Option<std.bytes.Bytes> = .None
+        // Like the original, leave files alone that have a zero byte near the start.
+        let head = std.num.min(bytes.len, 8192)
+        if f.options.text is .Some(rules) && std.bytes.find_byte(bytes, 0, head, 0) == head { new = rules.apply(bytes)? }
+        if new is .Some(text) {
+            state = .Changed
+            push_data(mut p.out, text)
+        } else {
+            push_data(mut p.out, bytes)
+        }
+        p.out.push_byte('\n')
+    }
+    while f.blobs.len() <= mark { f.blobs.push(.Unknown) }
+    f.blobs[mark.to_u64()] = state
+    f.blob_marks.insert(id, mark)
+}
+
+fn Filter.reset(mut f: Filter, mut s: Source, mut p: Pipes, name: Spot) needs { Sys } fails { Stop } {
+    f.use_ref(s.view(name), false)
+    let .Some(from) = field(mut s, "from ")? else { return }
+    let id = f.reference(s.view(from))?
+    skip_blank(mut s)?
+    let target = f.history.node(id).target
+    if target == NONE { return }
+    let ref = f.new_ref(s.view(name))
+    f.use_ref(ref, true)
+    f.push_reset(mut p, ref, target)
+}
+
+fn Filter.push_reset(f: Filter, mut p: Pipes, ref: [u8], target: u32) {
+    push_line(mut p.out, "reset ", ref)
+    p.out.push_str("from ")
+    if target == NONE { p.out.push_str(DELETED) } else { push_reference(mut p.out, f.history.node(target)) }
+    p.out.push_str("\n\n")
+}
+
+/// Splits `NAME <EMAIL> DATE`.
+fn split_user(d: [u8]) -> ([u8], [u8], [u8]) from { d } fails { Stop } {
+    let open = std.bytes.find(d, 0, d.len, b" <")
+    if open == d.len { fail bad_stream(d) }
+    let close = std.bytes.find(d, open + 2, d.len, b"> ")
+    if close == d.len { fail bad_stream(d) }
+    (d[..open], d[open + 2..close], d[close + 2..])
+}
+
+fn Filter.push_user(mut f: Filter, mut out: std.bytes.Bytes, key: str, user: [u8]) fails { Stop } {
+    out.push_str(key)
+    if !f.options.mailmap.is_empty() {
+        let (name, email, date) = split_user(user)?
+        f.options.mailmap.write(name, email, mut out)
+        out.push_byte(' ')
+        out.push_bytes(date)
+    } else {
+        out.push_bytes(user)
+    }
+    out.push_byte('\n')
+}
+
+fn Filter.tag(mut f: Filter, mut s: Source, mut p: Pipes, name: Spot) needs { Sys } fails { Stop } {
+    let full = std.bytes.of_str("refs/tags/")
+    for c in s.view(name) { full.push(c) }
+    f.use_ref(full, false)
+    let mark = optional_mark(mut s)?
+    let .Some(from) = field(mut s, "from ")? else { fail bad_stream(s.view(name)) }
+    let target = f.history.node(f.reference(s.view(from))?).target
+    let old = original_id(mut s)?
+    let tagger = field(mut s, "tagger ")?
+    let message = data(mut s)?
+    let id = f.history.add(mark, old)
+    if target == NONE {
+        f.history.nodes[id.to_u64()].target = NONE
+        return
+    }
+    let ref = f.new_ref(full)
+    f.use_ref(ref, true)
+    push_line(mut p.out, "tag ", ref.view_of()[10..])
+    if mark != 0 { push_line(mut p.out, "mark :", std.bytes.of_str("$mark")) }
+    p.out.push_str("from ")
+    push_reference(mut p.out, f.history.node(target))
+    p.out.push_byte('\n')
+    if tagger is .Some(user) && !std.bytes.starts_with(s.view(user), b" <") { f.push_user(mut p.out, "tagger ", s.view(user))? }
+    let new: Option<std.bytes.Bytes> = if f.options.message is .Some(rules) { rules.apply(s.view(message))? } else { .None }
+    if new is .Some(text) { push_data(mut p.out, text) } else { push_data(mut p.out, s.view(message)) }
+    p.out.push_byte('\n')
+}
+
+fn Filter.path_id(mut f: Filter, path: [u8]) -> u32 {
+    let id = f.names.id(path)
+    if id == f.renamed.len() {
+        f.renamed.push(UNKNOWN)
+        f.touched.push(false)
+    }
+    id
+}
+
+/// What a path is called now, or `DROPPED`.
+fn Filter.new_path(mut f: Filter, path: u32) -> u32 fails { Stop } {
+    let known = f.renamed[path.to_u64()]
+    if known != UNKNOWN { return known }
+    let new = f.options.paths.apply(f.names.path(path))?
+    let id = DROPPED
+    if new is .Some(name) && name.len() > 0 { id = f.path_id(name) }
+    f.renamed[path.to_u64()] = id
+    id
+}
+
+/// Reads `M MODE BLOB PATH` or `D PATH`.
+fn Filter.parse_change(mut f: Filter, line: [u8]) -> Change fails { Stop } {
+    if line[0] == 'D' { return Change { deleted: true, path: f.path_id(unquote(line[2..])) } }
+    let mode_end = std.bytes.find_byte(line, 2, line.len, ' ')
+    if mode_end == line.len { fail bad_stream(line) }
+    let blob_end = std.bytes.find_byte(line, mode_end + 1, line.len, ' ')
+    if blob_end == line.len { fail bad_stream(line) }
+    let mode = number(line[2..mode_end])?.to_u32()
+    let blob = line[mode_end + 1..blob_end]
+    let name = line[blob_end + 1..]
+    let path = if name.len > 0 && name[0] == '"' { f.path_id(unquote(name)) } else { f.path_id(name) }
+    if blob[0] == ':' { return Change { path, mode, mark: number(blob[1..])?.to_u32() } }
+    Change { path, mode, oid: Oid.parse(blob) ?? fail sha1_only() }
+}
+
+/// Drops and renames changes, and sorts them by path.
+fn Filter.filter_changes(mut f: Filter, changes: [Change], commit: Oid) -> Vec<Change> fails { Stop } {
+    let moved: Vec<Change> = Vec.with_capacity(changes.len)
+    for c in changes {
+        let path = f.new_path(c.path)?
+        if path == DROPPED { continue }
+        let new = c
+        new.path = path
+        moved.push(new)
+    }
+    if moved.len() > 1 {
+        let names = std.mem.replace(mut f.names, Names.new())
+        moved.sort_by { a, b => std.bytes.cmp(names.path(a.path), names.path(b.path)) }
+        f.names = move names
+    }
+    let kept: Vec<Change> = []
+    for c in moved {
+        let at = kept.len()
+        if at > 0 && kept[at - 1].path == c.path {
+            // Renaming made two paths into one. That works if one of them is gone, or both are equal.
+            let first = kept[at - 1]
+            if c.deleted || (!first.deleted && c.mode == first.mode && c.mark == first.mark && c.oid == first.oid) {
+                f.touched[c.path.to_u64()] = true
+                continue
+            }
+            if !first.deleted {
+                let hex = std.bytes.Bytes.new()
+                commit.write(mut hex)
+                fail Stop { text: "File renaming caused colliding pathnames!\n  Commit: ${printable(hex)}\n  Filename: ${printable(f.names.path(c.path))}" }
+            }
+            at -= 1
+        }
+        if !c.deleted {
+            let state = f.blob_state(c.mark)
+            if state == .Changed { f.touched[c.path.to_u64()] = true }
+            if state == .Dropped || (c.mark == 0 && f.options.strip.contains(c.oid)) {
+                f.touched[c.path.to_u64()] = true
+                continue
+            }
+        }
+        if at < kept.len() { kept[at] = c } else { kept.push(c) }
+    }
+    kept
+}
+
+/// Reads the changes of a merge against another parent.
+fn Filter.changes_from(mut f: Filter, mut p: Pipes, parent: Oid, commit: Oid) -> Vec<Change> needs { Sys } fails { Stop } {
+    let changes: Vec<Change> = []
+    let raw = p.diff(parent, commit)?
+    let at: u64 = 0
+    while next_piece(raw, 0, mut at) is .Some(info) {
+        let .Some(path) = next_piece(raw, 0, mut at) else { fail bad_stream(info) }
+        // `:OLDMODE MODE OLDOID OID TYPE`
+        if info.len < 98 || info[0] != ':' { fail bad_stream(info) }
+        let c = Change { path: f.path_id(path) }
+        if info[97] == 'D' { c.deleted = true } else {
+            c.mode = number(info[8..14])?.to_u32()
+            c.oid = Oid.parse(info[56..96]) ?? fail sha1_only()
+            if f.blob_marks.get_cloned(c.oid) is .Some(mark) {
+                c.mark = mark
+                c.oid = NO_OID
+            }
+        }
+        changes.push(c)
+    }
+    changes
+}
+
+/// A parent of the commit at hand.
+@derive(Copy)
+struct Parent {
+    /// `NONE` if nothing of its history is left.
+    now: u32
+    old: u32
+    /// Its commit was dropped, so an ancestor may stand in for it.
+    rewritten: bool
+}
+
+/// Drops parents that no longer exist, and those that became redundant. If that would leave a
+/// merge with one parent, all stay for now and the second answer is the one that would remain.
+fn Filter.trim_parents(mut f: Filter, all: [Parent]) -> (Vec<u32>, u32) {
+    let left: Vec<Parent> = []
+    for x in all { if x.now != NONE { left.push(x) } }
+    let parents: Vec<u32> = []
+    for x in left { parents.push(x.now) }
+    if left.len() < 2 || f.options.prune_degenerate == .Never { return (parents, NONE) }
+
+    let unique: Vec<Parent> = []
+    for x in left {
+        let again = false
+        for u in unique { if u.now == x.now { again = true } }
+        if !again || !x.rewritten { unique.push(x) }
+    }
+    if unique.len() < 2 { return (parents, unique[0].now) }
+
+    let trimmed: Vec<u32> = []
+    for i in 0..unique.len() {
+        let x = unique[i]
+        let redundant = false
+        if x.rewritten && !(f.options.no_ff && i == 0) {
+            for j in 0..unique.len() {
+                if i == j || redundant || !f.history.is_ancestor(x.now, unique[j].now, false) { continue }
+                // It was like this before, for example after a merge with --no-ff.
+                if f.options.prune_degenerate != .Always && f.history.is_ancestor(x.old, unique[j].old, true) { continue }
+                redundant = true
+            }
+        }
+        if !redundant { trimmed.push(x.now) }
+    }
+    if trimmed.len() < 2 { return (parents, trimmed[0]) }
+    (trimmed, NONE)
+}
+
+/// Whether a commit became empty. `only` is the parent a merge would be left with.
+fn Filter.is_empty_now(mut f: Filter, mut p: Pipes, parents: [u32], only: u32, all: [Parent], had_changes: bool, changes: [Change]) -> bool
+    needs { Sys } fails { Stop } {
+    if f.options.prune_empty == .Never { return false }
+    if parents.len >= 2 && only == NONE { return false }
+    if parents.len < 2 {
+        if !had_changes && f.options.prune_empty != .Always {
+            // It was empty to begin with: it goes only if its parent went.
+            let lost = parents.len < all.len || (all.len == 1 && f.history.node(all[0].old).skipped)
+            return changes.len == 0 && lost
+        }
+        if changes.len == 0 { return true }
+    }
+    if parents.len == 0 || p.is_dry() { return false }
+
+    // A path whose versions are all as they were still differs from the parent. Without renames
+    // that is certain. With renames the original assumes it until the first commit is dropped,
+    // and so do we, to arrive at the same history.
+    if all.len < 2 && (!f.can_collide || (!f.any_skipped && !f.with_data)) {
+        for c in changes { if !f.touched[c.path.to_u64()] { return false } }
+    }
+    let parent = f.history.node(if only != NONE { only } else { parents[0] })
+    for c in changes { if !f.same_in(mut p, parent, c)? { return false } }
+    true
+}
+
+/// Asks fast-import whether a parent already has a file like this.
+fn Filter.same_in(f: Filter, mut p: Pipes, parent: Node, c: Change) -> bool needs { Sys } fails { Stop } {
+    let name = std.bytes.Bytes.new()
+    push_quoted(mut name, f.names.path(c.path))
+    // The original splits the answer at spaces, so it never recognizes such names.
+    for b in name.view_of() { if std.bytes.is_space(b) || b == 11 || b == 12 { return false } }
+    p.out.push_str("ls ")
+    push_reference(mut p.out, parent)
+    p.out.push_byte(' ')
+    push_line(mut p.out, "", name)
+    let expected = std.bytes.Bytes.new()
+    if c.deleted {
+        expected.push_str("missing ")
+        expected.push_bytes(name)
+        return std.bytes.eq(p.ask()?, expected)
+    }
+    expected.push_u64(c.mode.to_u64())
+    expected.push_str(" blob ")
+    let answer = p.ask()?.to_vec()
+    if c.mark == 0 { c.oid.write(mut expected) } else {
+        push_line(mut p.out, "get-mark :", std.bytes.of_str("${c.mark}"))
+        expected.push_bytes(p.ask()?)
+    }
+    expected.push_byte('\t')
+    expected.push_bytes(name)
+    std.bytes.eq(answer, expected)
+}
+
+fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// The new name of a kept commit, from fast-import if need be.
+pub fn Filter.new_id(mut f: Filter, mut p: Pipes, id: u32) -> Oid needs { Sys } fails { Stop } {
+    let n = f.history.node(id)
+    if n.new != NO_OID || p.is_dry() { return n.new }
+    push_line(mut p.out, "get-mark :", std.bytes.of_str("${n.mark}"))
+    let new = Oid.parse(p.ask()?) ?? fail Stop.error("unexpected answer from git fast-import")
+    f.history.nodes[id.to_u64()].new = new
+    new
+}
+
+/// Updates the names of older commits in a message, full or shortened to seven or more digits.
+fn Filter.update_ids(mut f: Filter, mut p: Pipes, message: [u8]) -> Option<std.bytes.Bytes> needs { Sys } fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let at: u64 = 0
+    while at < message.len {
+        if !is_word(message[at]) { at += 1; continue }
+        let from = at
+        let hex = true
+        while at < message.len && is_word(message[at]) {
+            if hex_digit(message[at]) > 15 { hex = false }
+            at += 1
+        }
+        if !hex || at - from < 7 || at - from > 40 { continue }
+        let digits = message[from..at]
+        let id = f.history.find(digits)
+        if id == NONE {
+            let _ = f.dangling.insert(digits.to_vec())
+            continue
+        }
+        let name = std.bytes.Bytes.new()
+        f.new_id(mut p, id)?.write(mut name)
+        out.push_bytes(message[copied..from])
+        out.push_bytes(name.view_of()[..at - from])
+        copied = at
+    }
+    if copied == 0 { return .None }
+    out.push_bytes(message[copied..])
+    .Some(out)
+}
+
+fn Filter.commit(mut f: Filter, mut s: Source, mut p: Pipes, name: Spot) needs { Sys } fails { Stop } {
+    let mark = optional_mark(mut s)?
+    let old = original_id(mut s)?
+    let author = field(mut s, "author ")?
+    let .Some(committer) = field(mut s, "committer ")? else { fail bad_stream(s.view(need(mut s)?)) }
+    // Signatures and the encoding pass through as they are.
+    let extra = Spot { from: s.at, to: s.at }
+    while field(mut s, "gpgsig ")?.is_some() {
+        let .Some(size) = field(mut s, "data ")? else { fail bad_stream(s.view(need(mut s)?)) }
+        let n = number(s.view(size))?
+        let _ = s.block(n)?
+        extra.to = s.at
+        skip_blank(mut s)?
+    }
+    if field(mut s, "encoding ")?.is_some() { extra.to = s.at }
+    let message = data(mut s)?
+
+    let all: Vec<Parent> = []
+    while true {
+        let key = if all.len() == 0 { "from " } else { "merge " }
+        let .Some(from) = field(mut s, key)? else { break }
+        let id = f.reference(s.view(from))?
+        let n = f.history.node(id)
+        all.push(Parent { now: n.target, old: id, rewritten: n.skipped || f.options.prune_degenerate == .Always })
+    }
+
+    let is_notes = std.bytes.starts_with(s.view(name), b"refs/notes/")
+    let read: Vec<Change> = []
+    let had_changes = false
+    while s.line()? is .Some(line) {
+        let v = s.view(line)
+        if v.len == 0 { break }
+        if v.len < 3 || v[1] != ' ' || (v[0] != 'M' && v[0] != 'D') {
+            s.back(line)
+            break
+        }
+        had_changes = true
+        read.push(f.parse_change(v)?)
+    }
+
+    if !std.bytes.eq(f.last_branch, s.view(name)) {
+        f.use_ref(s.view(name), false)
+        f.last_branch = s.view(name).to_vec()
+    }
+    let id = f.history.add(mark, old)
+    if is_notes {
+        // Notes are filed under the names of commits, so filtering would only break them.
+        f.use_ref(s.view(name), true)
+        let parents: Vec<u32> = []
+        for x in all { if x.now != NONE { parents.push(x.now) } }
+        let kept: Vec<Change> = []
+        for c in read { if f.blob_state(c.mark) != .Dropped { kept.push(c) } }
+        f.push_commit(mut p, s, id, s.view(name), author, committer, extra, s.view(message), parents, kept, false)?
+        return
+    }
+
+    f.history.nodes[id.to_u64()].filtered = true
+    let edited: Option<std.bytes.Bytes> = if f.options.message is .Some(rules) { rules.apply(s.view(message))? } else { .None }
+    if !f.options.keep_hashes && !p.is_dry() {
+        let updated = if edited is .Some(text) { f.update_ids(mut p, text)? } else { f.update_ids(mut p, s.view(message))? }
+        if updated.is_some() { edited = move updated }
+    }
+    let branch = f.new_ref(s.view(name))
+    let changes = f.filter_changes(read, old)?
+
+    let now: Vec<u32> = []
+    let before: Vec<u32> = []
+    for x in all {
+        now.push(x.now)
+        before.push(x.old)
+    }
+    f.history.set_parents(id, now, before)
+    let (parents, only) = f.trim_parents(all)
+    let first = if all.len() > 1 || (all.len() == 1 && all[0].now != NONE) { all[0].now } else { NONE }
+    if parents.len() > 0 && (first != parents[0] || (only != NONE && only != parents[0])) {
+        // The changes we read are against a parent that is not the first any more.
+        let next = if only != NONE { only } else { parents[0] }
+        for x in all {
+            if x.now != next { continue }
+            let again = f.changes_from(mut p, f.history.node(x.old).old, old)?
+            changes = f.filter_changes(again, old)?
+            break
+        }
+    }
+
+    if f.is_empty_now(mut p, parents, only, all, had_changes, changes)? {
+        f.any_skipped = true
+        let target = if only != NONE { only } else if parents.len() > 0 { parents[0] } else { NONE }
+        f.history.nodes[id.to_u64()].skipped = true
+        f.history.nodes[id.to_u64()].target = target
+        if std.bytes.starts_with(branch, b"refs/") || std.bytes.eq(branch, b"HEAD") {
+            f.use_ref(branch, true)
+            f.push_reset(mut p, branch, target)
+        }
+        return
+    }
+    f.use_ref(branch, true)
+    if all.len() >= 2 && parents.len() < 2 { f.flattened.push(id) }
+    if edited is .Some(text) {
+        f.push_commit(mut p, s, id, branch, author, committer, extra, text, parents, changes, true)?
+    } else {
+        f.push_commit(mut p, s, id, branch, author, committer, extra, s.view(message), parents, changes, true)?
+    }
+}
+
+fn Filter.push_commit(
+    mut f: Filter, mut p: Pipes, s: Source, id: u32, branch: [u8], author: Option<Spot>, committer: Spot, extra: Spot,
+    message: [u8], parents: [u32], changes: [Change], translate: bool,
+) fails { Stop } {
+    if parents.len == 0 { push_line(mut p.out, "reset ", branch) }
+    push_line(mut p.out, "commit ", branch)
+    p.out.push_str("mark :")
+    p.out.push_u64(f.history.node(id).mark.to_u64())
+    p.out.push_byte('\n')
+    let by = committer
+    if author is .Some(a) && !std.bytes.starts_with(s.view(a), b" <> ") { by = a }
+    if translate {
+        f.push_user(mut p.out, "author ", s.view(by))?
+        f.push_user(mut p.out, "committer ", s.view(committer))?
+    } else {
+        push_line(mut p.out, "author ", s.view(by))
+        push_line(mut p.out, "committer ", s.view(committer))
+    }
+    p.out.push_bytes(s.view(extra))
+    push_data(mut p.out, message)
+    if !std.bytes.ends_with(message, b"\n") && (parents.len > 0 || changes.len > 0) { p.out.push_byte('\n') }
+    for i in 0..parents.len {
+        p.out.push_str(if i == 0 { "from " } else { "merge " })
+        push_reference(mut p.out, f.history.node(parents[i]))
+        p.out.push_byte('\n')
+    }
+    for c in changes {
+        if c.deleted { p.out.push_str("D ") } else {
+            p.out.push_str("M ")
+            p.out.push_u64(c.mode.to_u64())
+            if c.mark == 0 {
+                p.out.push_byte(' ')
+                c.oid.write(mut p.out)
+            } else {
+                p.out.push_str(" :")
+                p.out.push_u64(c.mark.to_u64())
+            }
+            p.out.push_byte(' ')
+        }
+        push_quoted(mut p.out, f.names.path(c.path))
+        p.out.push_byte('\n')
+    }
+    if parents.len == 0 && changes.len == 0 { p.out.push_byte('\n') }
+    p.out.push_byte('\n')
+}

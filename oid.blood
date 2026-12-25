@@ -1,0 +1,82 @@
+/// SHA-1 object names, held as numbers so that comparing them sorts like their hex text.
+namespace filterrepo
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Oid {
+    pub a: u64
+    pub b: u64
+    pub c: u32
+}
+
+/// What git writes for "no object".
+pub const NO_OID: Oid = Oid { a: 0, b: 0, c: 0 }
+
+const HEX: str = "0123456789abcdef"
+
+/// The value of a lowercase hex digit, or 16.
+pub fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    16
+}
+
+fn hex_number(d: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for c in d {
+        let v = hex_digit(c)
+        if v > 15 { return .None }
+        n = (n << 4) | v
+    }
+    .Some(n)
+}
+
+/// Reads exactly 40 lowercase hex digits.
+pub fn Oid.parse(d: [u8]) -> Option<Oid> {
+    if d.len != 40 { return .None }
+    let .Some(a) = hex_number(d[0..16]) else { return .None }
+    let .Some(b) = hex_number(d[16..32]) else { return .None }
+    let .Some(c) = hex_number(d[32..40]) else { return .None }
+    .Some(Oid { a, b, c: c.to_u32() })
+}
+
+fn push_number(mut out: std.bytes.Bytes, n: u64, digits: u64) {
+    let left = digits
+    while left > 0 {
+        left -= 1
+        out.push_byte(HEX.byte((n >> (left * 4)) & 15))
+    }
+}
+
+pub fn Oid.write(o: Oid, mut out: std.bytes.Bytes) {
+    push_number(mut out, o.a, 16)
+    push_number(mut out, o.b, 16)
+    push_number(mut out, o.c.to_u64(), 8)
+}
+
+/// The first seven digits.
+pub fn Oid.short(o: Oid) -> u32 { (o.a >> 36).to_u32() }
+
+/// Whether the hex text starts with `digits`.
+pub fn Oid.starts_with(o: Oid, digits: [u8]) -> bool {
+    for i in 0..digits.len {
+        let n = if i < 16 { o.a >> (60 - i * 4) } else if i < 32 { o.b >> (60 - (i - 16) * 4) } else { o.c.to_u64() >> (28 - (i - 32) * 4) }
+        if (n & 15) != hex_digit(digits[i]) { return false }
+    }
+    true
+}
+
+test "object names" {
+    let text = b"0123456789abcdef0123456789abcdeffedcba98"
+    let .Some(o) = Oid.parse(text) else { assert false; return }
+    let out = std.bytes.Bytes.new()
+    o.write(mut out)
+    assert std.bytes.eq(out, text)
+    assert o.short() == 0x0123456
+    assert o.starts_with(b"0123456")
+    assert o.starts_with(text)
+    assert !o.starts_with(b"0123457")
+    assert !o.starts_with(b"0123456789abcdef0123456789abcdeffedcba99")
+    assert Oid.parse(b"0123").is_none()
+    assert Oid.parse(b"0123456789ABCDEF0123456789abcdeffedcba98").is_none()
+    assert NO_OID < o
+}

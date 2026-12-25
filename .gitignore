@@ -1,0 +1,10 @@
+/git-filter-repo-blood
+/build/
+/.blood/
+*.db
+.DS_Store
+.env
+.env.*
+.DS_Store
+*.log
+.blood/

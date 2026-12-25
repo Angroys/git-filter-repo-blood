@@ -1,0 +1,116 @@
+/// Mailmap files: new names and emails for people.
+namespace filterrepo
+
+struct Person {
+    /// Empty matches any name.
+    old_name: Vec<u8>
+    /// `.None` matches any email.
+    old_email: Option<Vec<u8>>
+    new_name: Vec<u8>
+    new_email: Vec<u8>
+}
+
+pub struct Mailmap {
+    priv people: Vec<Person> = []
+    /// `NAME <EMAIL>` to its translation, since the same people come up again and again.
+    priv known: Map<Vec<u8>, Vec<u8>> = Map.new()
+}
+
+pub fn Mailmap.is_empty(m: Mailmap) -> bool { m.people.len() == 0 }
+
+/// Splits `NAME <EMAIL> REST`.
+fn split_person(line: [u8]) -> Option<([u8], [u8], [u8])> from { line } {
+    let open = std.bytes.find_byte(line, 0, line.len, '<')
+    if open == line.len { return .None }
+    let close = std.bytes.find_byte(line, open, line.len, '>')
+    if close == line.len { return .None }
+    .Some((std.bytes.trim_ascii_end(line[..open]), line[open + 1..close], std.bytes.trim_ascii_start(line[close + 1..])))
+}
+
+pub fn Mailmap.parse(text: [u8]) -> Mailmap fails { Stop } {
+    let m = Mailmap {}
+    let all = lines(text)
+    let count: u64 = 0
+    while all.next() is .Some(raw) {
+        count += 1
+        let line = std.bytes.trim_ascii(raw[..std.bytes.find_byte(raw, 0, raw.len, '#')])
+        if line.len == 0 { continue }
+        let bad = Stop { text: "Unparseable mailmap file: line #$count is bad: ${printable(raw)}" }
+        let .Some((new_name, new_email, rest)) = split_person(line) else { fail bad }
+        let p = Person { old_name: [], old_email: .Some(new_email.to_vec()), new_name: new_name.to_vec(), new_email: new_email.to_vec() }
+        if rest.len > 0 {
+            if split_person(rest) is .Some((name, email, more)) {
+                if more.len > 0 { fail bad }
+                p.old_name = name.to_vec()
+                p.old_email = .Some(email.to_vec())
+            } else {
+                p.old_name = rest.to_vec()
+                p.old_email = .None
+            }
+        }
+        // A later line for the same person takes the place of the earlier one.
+        let place = m.people.len()
+        for i in 0..m.people.len() {
+            if m.people[i].old_name == p.old_name && m.people[i].old_email == p.old_email { place = i }
+        }
+        if place < m.people.len() { let _ = std.mem.replace(mut m.people[place], move p) } else { m.people.push(move p) }
+    }
+    m
+}
+
+fn same_email(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+pub fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Writes `NAME <EMAIL>`, translated.
+pub fn Mailmap.write(mut m: Mailmap, name: [u8], email: [u8], mut out: std.bytes.Bytes) {
+    let key = person(name, email)
+    if m.known.index_of_opt(key) is .Some(i) {
+        out.push_bytes(m.known.values_view()[i])
+        return
+    }
+    let new = key.clone()
+    for p in m.people {
+        let email_fits = match p.old_email { .Some(old) => same_email(old, email), .None => true }
+        if email_fits && (p.old_name.len() == 0 || std.bytes.eq(p.old_name, name)) {
+            new = person(
+                if p.new_name.len() > 0 { p.new_name.view_of() } else { name },
+                if p.new_email.len() > 0 { p.new_email.view_of() } else { email },
+            )
+            break
+        }
+    }
+    out.push_bytes(new)
+    m.known.insert(key, new)
+}
+
+fn person(name: [u8], email: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(name.len + email.len + 3)
+    b.push_bytes(name)
+    b.push_str(" <")
+    b.push_bytes(email)
+    b.push_byte('>')
+    b.into_vec()
+}
+
+priv fn translated(mut m: Mailmap, name: str, email: str) -> str {
+    let out = std.bytes.Bytes.new()
+    m.write(name, email, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "mailmap" {
+    let m = Mailmap.parse(b"# people\nNew Name <me@example.com>\n<new@example.com> <OLD@example.com> # moved\nFull <f@x> Nick <n@x>\nOnly <o@x> Just Name\n")?
+    assert translated(mut m, "x", "ME@example.com") == "New Name <me@example.com>"
+    assert translated(mut m, "x", "old@example.com") == "x <new@example.com>"
+    assert translated(mut m, "Nick", "n@x") == "Full <f@x>"
+    assert translated(mut m, "Other", "n@x") == "Other <n@x>"
+    assert translated(mut m, "Just Name", "any") == "Only <o@x>"
+    assert translated(mut m, "Just Name", "any") == "Only <o@x>"
+    let why = try { let _ = Mailmap.parse(b"\nno email\n")?; "" } catch { Stop { text, .. } => text }
+    assert why == "Unparseable mailmap file: line #2 is bad: no email"
+}

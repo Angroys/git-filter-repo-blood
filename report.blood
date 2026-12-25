@@ -1,0 +1,234 @@
+/// The files that say what a run changed. Later runs add to them.
+namespace filterrepo
+
+@derive(Copy)
+struct Pair {
+    old: Oid
+    /// Zero if it is gone.
+    new: Oid
+}
+
+struct RefPair {
+    name: Vec<u8>
+    pair: Pair
+}
+
+/// What earlier runs left behind.
+pub struct Earlier {
+    priv commits: Vec<Pair> = []
+    priv refs: Vec<RefPair> = []
+    priv first: Vec<Pair> = []
+}
+
+fn read_pairs(path: str, header: bool) -> Vec<RefPair> needs { std.sys.Fs } fails { Stop } {
+    let text = try { std.sys.Fs.read(path)? } catch { e => fail Stop.io("cannot read the record of the earlier run", e) }
+    let out: Vec<RefPair> = []
+    let all = lines(text)
+    if header { let _ = all.next() }
+    while all.next() is .Some(line) {
+        if line.len < 81 { fail Stop.error("$path is damaged") }
+        let .Some(old) = Oid.parse(line[..40]) else { fail Stop.error("$path is damaged") }
+        let .Some(new) = Oid.parse(line[41..81]) else { fail Stop.error("$path is damaged") }
+        out.push(RefPair { name: if line.len > 82 { line[82..].to_vec() } else { [] }, pair: Pair { old, new } })
+    }
+    out
+}
+
+fn only_pairs(all: [RefPair]) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(all.len)
+    for r in all { out.push(r.pair) }
+    out
+}
+
+pub fn Earlier.read(r: Repo) -> Earlier needs { std.sys.Fs } fails { Stop } {
+    Earlier {
+        commits: only_pairs(read_pairs(r.file("commit-map"), true)?)
+        refs: read_pairs(r.file("ref-map"), true)?
+        first: only_pairs(read_pairs(r.file("first-changed-commits"), false)?)
+    }
+}
+
+/// Finds this run's commits by their old names.
+struct Index { priv ids: Vec<u32> }
+
+fn Index.new(h: History) -> Index {
+    let ids: Vec<u32> = []
+    for i in 1..h.nodes.len() { if h.nodes[i].filtered { ids.push(i.to_u32()) } }
+    ids.sort_unstable_by { a, b => h.nodes[a.to_u64()].old.cmp(h.nodes[b.to_u64()].old) }
+    Index { ids }
+}
+
+fn Index.find(x: Index, h: History, old: Oid) -> u32 {
+    let from: u64 = 0
+    let to = x.ids.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if h.nodes[x.ids[mid].to_u64()].old < old { from = mid + 1 } else { to = mid }
+    }
+    if from < x.ids.len() && h.nodes[x.ids[from].to_u64()].old == old { x.ids[from] } else { NONE }
+}
+
+/// The new name, or zero for a dropped commit.
+fn History.result(h: History, id: u32) -> Oid { if h.node(id).skipped { NO_OID } else { h.node(id).new } }
+
+/// Like [[History.result]], but a dropped commit answers with its nearest kept ancestor.
+fn History.landing(h: History, id: u32) -> Oid {
+    let target = h.node(id).target
+    if target == NONE { NO_OID } else { h.node(target).new }
+}
+
+fn get(m: Map<Oid, Oid>, key: Oid) -> Oid { m.get_cloned(key) ?? key }
+
+fn sorted_pairs(m: Map<Oid, Oid>) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(m.len())
+    m.for_each { old, new => out.push(Pair { old, new }) }
+    out.sort_unstable_by { a, b => a.old.cmp(b.old) }
+    out
+}
+
+fn push_pair(mut out: std.bytes.Bytes, p: Pair) {
+    p.old.write(mut out)
+    out.push_byte(' ')
+    p.new.write(mut out)
+}
+
+fn Repo.write_file(r: Repo, name: str, move text: std.bytes.Bytes) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.write(r.file(name), text.into_vec())? } catch { e => fail Stop.io("cannot write a report", e) }
+}
+
+fn changed_parent(h: History, changed_before: Set<Oid>, id: u32) -> bool {
+    for p in h.old_parents(id) {
+        let n = h.node(p)
+        if (n.filtered && h.result(p) != n.old) || changed_before.contains(n.old) { return true }
+    }
+    false
+}
+
+/// The commits whose own change is not explained by a changed parent.
+fn first_changes(h: History, x: Index, e: Earlier, renamed: Map<Oid, Oid>) -> Vec<Pair> {
+    let changed_before: Set<Oid> = Set.new()
+    let original: Map<Oid, Oid> = Map.new()
+    for c in e.commits {
+        original.insert(c.new, c.old)
+        if c.old != c.new && c.new != NO_OID { let _ = changed_before.insert(c.new) }
+    }
+    let out: Map<Oid, Oid> = Map.new()
+    for id in x.ids {
+        let old = h.node(id).old
+        if h.result(id) == old || get(original, old) != old || changed_parent(h, changed_before, id) { continue }
+        out.insert(old, h.landing(id))
+    }
+    for f in e.first {
+        if f.new == NO_OID {
+            out.insert(f.old, f.new)
+            continue
+        }
+        let between = get(renamed, f.old)
+        let landed = x.find(h, f.new)
+        if between == NO_OID {
+            let now = if landed == NONE { f.new } else { h.result(landed) }
+            if now == f.new { out.insert(f.old, f.new) }
+            continue
+        }
+        let id = x.find(h, between)
+        if id == NONE {
+            out.insert(f.old, f.new)
+        } else if !changed_parent(h, changed_before, id) {
+            out.insert(f.old, h.landing(id))
+        }
+    }
+    sorted_pairs(out)
+}
+
+/// Writes all reports. `r.refs` holds the refs from before the run.
+pub fn write_reports(r: Repo, f: Filter, e: Earlier, again: bool) needs { Sys } fails { Stop } {
+    let h = f.history
+    let x = Index.new(h)
+    let renamed: Map<Oid, Oid> = Map.new()
+    let original: Map<Oid, Oid> = Map.new()
+    let all: Map<Oid, Oid> = Map.new()
+    for c in e.commits {
+        renamed.insert(c.old, c.new)
+        original.insert(c.new, c.old)
+        let id = x.find(h, c.new)
+        all.insert(c.old, if id == NONE { c.new } else { h.result(id) })
+    }
+    for id in x.ids { if !original.contains(h.node(id).old) { all.insert(h.node(id).old, h.result(id)) } }
+    let known: Set<Oid> = Set.new()
+    let text = std.bytes.Bytes.with_capacity(all.len() * 82 + 82)
+    text.push_str("old                                      new\n")
+    for p in sorted_pairs(all) {
+        let _ = known.insert(p.old)
+        push_pair(mut text, p)
+        text.push_byte('\n')
+    }
+    r.write_file("commit-map", move text)?
+
+    let refs = e.refs.clone()
+    let have: Set<Vec<u8>> = Set.new()
+    for p in refs { let _ = have.insert(p.name.clone()) }
+    for i in 0..r.refs.len() {
+        let name = r.refs.keys_view()[i]
+        let used = f.refs.get_cloned(name) ?? RefUse {}
+        if !used.exported || have.contains(name) { continue }
+        refs.push(RefPair { name: name.clone(), pair: Pair { old: get(original, r.refs.values_view()[i]), new: NO_OID } })
+    }
+    let now: Option<Map<Vec<u8>, Oid>> = .None
+    for p in mut refs {
+        let used = f.refs.get_cloned(p.name) ?? RefUse {}
+        if !used.imported { continue }
+        if known.contains(p.pair.old) {
+            let between = get(renamed, p.pair.old)
+            let id = x.find(h, between)
+            p.pair.new = if id == NONE { between } else { h.landing(id) }
+        } else {
+            // An annotated tag, for example.
+            if now.is_none() { now = .Some(read_refs(r.dir)?) }
+            if now is .Some(found) { p.pair.new = found.get_cloned(p.name) ?? NO_OID }
+        }
+    }
+    refs.sort_by { a, b => std.bytes.cmp(a.name, b.name) }
+    text = std.bytes.Bytes.new()
+    text.push_str("old                                      new                                      ref\n")
+    let changed = std.bytes.Bytes.new()
+    for p in refs {
+        push_pair(mut text, p.pair)
+        text.push_byte(' ')
+        text.push_bytes(p.name)
+        text.push_byte('\n')
+        if p.pair.old != p.pair.new { push_line(mut changed, "", p.name) }
+    }
+    r.write_file("ref-map", move text)?
+    r.write_file("changed-refs", move changed)?
+
+    text = std.bytes.Bytes.new()
+    for p in first_changes(h, x, e, renamed) {
+        push_pair(mut text, p)
+        text.push_byte('\n')
+    }
+    r.write_file("first-changed-commits", move text)?
+    r.write_file("suboptimal-issues", issues(f))?
+    text = std.bytes.Bytes.new()
+    text.push_str("This file exists to allow you to filter again without --force,\nand to specify that metadata files should be updated instead\nof rewritten")
+    r.write_file("already_ran", move text)?
+}
+
+fn issues(f: Filter) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    if f.flattened.len() > 0 {
+        text.push_str("The following commits used to be merge commits but due to filtering\nare now regular commits; they likely have suboptimal commit messages\n(e.g. \"Merge branch next into master\").  Original commit hash on the\nleft, commit hash after filtering/rewriting on the right:\n")
+        for id in f.flattened {
+            text.push_str("  ")
+            push_pair(mut text, Pair { old: f.history.node(id).old, new: f.history.node(id).new })
+            text.push_byte('\n')
+        }
+        text.push_byte('\n')
+    }
+    if f.dangling.len() > 0 {
+        text.push_str("The following commits were filtered out, but referenced in another\ncommit message.  The reference to the now-nonexistent commit hash\n(or a substring thereof) was left as-is in any commit messages:\n")
+        for digits in f.dangling.items_view() { push_line(mut text, "  ", digits) }
+        text.push_byte('\n')
+    }
+    if text.is_empty() { text.push_str("No filtering problems encountered.\n") }
+    text
+}

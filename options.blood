@@ -1,0 +1,227 @@
+/// The command line.
+namespace filterrepo
+
+/// When to drop commits that became empty, and parents that became redundant.
+@derive(Copy, Eq)
+pub enum Prune { Auto, Always, Never }
+
+pub struct Options {
+    pub analyze: bool = false
+    pub report_dir: str = ""
+    pub paths: PathRules
+    pub text: Option<TextRules> = .None
+    pub message: Option<TextRules> = .None
+    pub mailmap: Mailmap
+    /// 0 means no limit.
+    pub max_blob_size: u64 = 0
+    pub strip: Set<Oid>
+    /// Old and new start of tag names, with `refs/tags/`.
+    pub tag_rename: Option<(Vec<u8>, Vec<u8>)> = .None
+    pub keep_hashes: bool = false
+    pub keep_encoding: bool = false
+    pub prune_empty: Prune = .Auto
+    pub prune_degenerate: Prune = .Auto
+    pub no_ff: bool = false
+    /// Empty until a default is chosen.
+    pub replace_refs: str = ""
+    pub refs: Vec<str> = []
+    pub partial: bool = false
+    pub date_order: bool = false
+    pub no_gc: bool = false
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub quiet: bool = false
+}
+
+/// Whether we also clean up and repack at the end.
+pub fn Options.repacks(o: Options) -> bool { !o.partial && !o.no_gc }
+
+/// What the command line asks for.
+pub enum Request {
+    Run { options: Options }
+    Help
+    Version
+}
+
+fn usage(why: str) -> Stop { Stop { text: "git-filter-repo-blood: error: $why\nTry 'git-filter-repo-blood --help'.", code: 2 } }
+
+struct Args {
+    all: Vec<std.bytes.Bytes>
+    at: u64 = 0
+    /// The value in `--name=value`.
+    inline: Option<Vec<u8>> = .None
+    name: str = ""
+}
+
+/// Moves to the next option.
+fn Args.next(mut a: Args) -> bool fails { Stop } {
+    if a.at == a.all.len() { return false }
+    let word = a.all[a.at].view_of()
+    a.at += 1
+    let cut = if std.bytes.starts_with(word, b"--") { std.bytes.find_byte(word, 0, word.len, '=') } else { word.len }
+    a.name = printable(word[..cut])
+    a.inline = if cut < word.len { .Some(word[cut + 1..].to_vec()) } else { .None }
+    if !a.name.starts_with("-") { fail usage("unrecognized arguments: ${a.name}") }
+    true
+}
+
+fn Args.value(mut a: Args) -> Vec<u8> fails { Stop } {
+    if std.mem.replace(mut a.inline, .None) is .Some(v) { return v.clone() }
+    if a.at == a.all.len() || (std.bytes.starts_with(a.all[a.at], b"-") && a.all[a.at].len() > 1) {
+        fail usage("argument ${a.name}: expected one argument")
+    }
+    a.at += 1
+    a.all[a.at - 1].view_of().to_vec()
+}
+
+fn Args.text(mut a: Args) -> str fails { Stop } {
+    let v = a.value()?
+    try { std.bytes.to_str(v)? } catch { _ => fail usage("argument ${a.name}: '${printable(v)}' is not UTF-8") }
+}
+
+/// Reads the file an option names.
+fn Args.file(mut a: Args, dir: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    let name = a.text()?
+    try { std.sys.Fs.read(in_dir(dir, name))? } catch { _ => fail Stop { text: "Cannot read $name" } }
+}
+
+/// `name`, seen from `dir`.
+pub fn in_dir(dir: str, name: str) -> str {
+    if dir.len() == 0 || name.starts_with("/") { name.clone() } else { std.path.join(dir, name) }
+}
+
+fn Args.prune(mut a: Args) -> Prune fails { Stop } {
+    match a.text()? {
+        "auto" => .Auto
+        "always" => .Always
+        "never" => .Never
+        _ => fail usage("argument ${a.name}: choose from always, auto, never")
+    }
+}
+
+fn blob_size(text: str) -> u64 fails { Stop } {
+    let bad = Stop.error("could not parse --strip-blobs-bigger-than argument $text")
+    let end = text.len()
+    let unit: u64 = 1
+    if text.ends_with("K") { unit = 1024 }
+    if text.ends_with("M") { unit = 1024 * 1024 }
+    if text.ends_with("G") { unit = 1024 * 1024 * 1024 }
+    if unit > 1 { end -= 1 }
+    let n = try { std.num.parse_u64(text[0..end].clone())? } catch { _ => fail bad }
+    n.checked_mul(unit) ?? std.u64.MAX
+}
+
+fn tag_pair(pair: [u8]) -> (Vec<u8>, Vec<u8>) fails { Stop } {
+    let colon = std.bytes.find_byte(pair, 0, pair.len, ':')
+    if colon == pair.len { fail Stop.error("--tag-rename expects one colon in its argument: <old_name:new_name>.") }
+    let old = std.bytes.of_str("refs/tags/")
+    let new = old.clone()
+    for c in pair[..colon] { old.push(c) }
+    for c in pair[colon + 1..] { new.push(c) }
+    (old, new)
+}
+
+/// Files are looked up from `dir`.
+pub fn parse_options(move words: Vec<std.bytes.Bytes>, dir: str) -> Request needs { std.sys.Fs } fails { Stop } {
+    if words.len() == 0 { fail Stop { text: "Usage: git-filter-repo-blood [options]; see 'git-filter-repo-blood --help'.\nNo arguments specified." } }
+    let a = Args { all: words }
+    let o = Options { paths: PathRules {}, mailmap: Mailmap {}, strip: Set.new() }
+    while a.next()? {
+        match a.name {
+            "--help" | "-h" => return .Help
+            "--version" => return .Version
+            "--analyze" => o.analyze = true
+            "--report-dir" => o.report_dir = a.text()?
+            "--path" | "--path-match" => o.paths.add_match(a.value()?)?
+            "--path-glob" => o.paths.add_glob(a.value()?)?
+            "--path-regex" => o.paths.add_regex(a.value()?)?
+            "--invert-paths" => o.paths.inclusive = false
+            "--use-base-name" => o.paths.base_name = true
+            "--path-rename" | "--path-rename-match" => o.paths.add_rename(a.value()?)?
+            "--paths-from-file" => o.paths.add_file(a.file(dir)?, "the --paths-from-file file")?
+            "--subdirectory-filter" => o.paths.add_subdirectory(a.value()?)?
+            "--to-subdirectory-filter" => o.paths.add_to_subdirectory(a.value()?)?
+            "--replace-text" => o.text = .Some(TextRules.parse(a.file(dir)?)?)
+            "--replace-message" => o.message = .Some(TextRules.parse(a.file(dir)?)?)
+            "--strip-blobs-bigger-than" => o.max_blob_size = blob_size(a.text()?)?
+            "--strip-blobs-with-ids" => {
+                let ids = a.file(dir)?
+                let all = lines(ids)
+                while all.next() is .Some(line) {
+                    let id = std.bytes.trim_ascii(line)
+                    if id.len == 0 { continue }
+                    let .Some(oid) = Oid.parse(id) else { fail Stop.error("'${printable(id)}' is not a full blob id") }
+                    let _ = o.strip.insert(oid)
+                }
+            }
+            "--tag-rename" => o.tag_rename = .Some(tag_pair(a.value()?)?)
+            "--mailmap" => o.mailmap = Mailmap.parse(a.file(dir)?)?
+            "--use-mailmap" => o.mailmap = Mailmap.parse(
+                try { std.sys.Fs.read(in_dir(dir, ".mailmap"))? } catch { _ => fail Stop { text: "Cannot read .mailmap" } },
+            )?
+            "--preserve-commit-hashes" => o.keep_hashes = true
+            "--preserve-commit-encoding" => o.keep_encoding = true
+            "--prune-empty" => o.prune_empty = a.prune()?
+            "--prune-degenerate" => o.prune_degenerate = a.prune()?
+            "--no-ff" => o.no_ff = true
+            "--replace-refs" => {
+                let kinds: Vec<str> = ["delete-no-add", "delete-and-add", "update-no-add", "update-or-add", "update-and-add", "old-default"]
+                o.replace_refs = a.text()?
+                if !kinds.contains(o.replace_refs) { fail usage("argument --replace-refs: choose from ${std.text.join(kinds, ", ")}") }
+            }
+            "--refs" => {
+                o.refs.push(a.text()?)
+                while a.at < a.all.len() && !std.bytes.starts_with(a.all[a.at], b"-") { o.refs.push(a.text()?) }
+            }
+            "--partial" => o.partial = true
+            "--date-order" => o.date_order = true
+            "--no-gc" => o.no_gc = true
+            "--force" | "-f" => o.force = true
+            "--dry-run" => o.dry_run = true
+            "--quiet" => o.quiet = true
+            _ => fail usage("unrecognized or unsupported option: ${a.name}")
+        }
+        if a.inline.is_some() { fail usage("argument ${a.name}: takes no value") }
+    }
+    if o.analyze && o.paths.rules.len() > 0 {
+        fail Stop.error("--analyze is incompatible with --path* flags; it's a read-only operation.")
+    }
+    if o.paths.base_name && o.paths.has_renames() { fail Stop.error("--use-base-name and --path-rename are incompatible.") }
+    o.paths.finish()
+    if o.refs.len() > 0 { o.partial = true } else { o.refs = ["--all"] }
+    if o.partial && o.replace_refs == "" { o.replace_refs = "update-no-add" }
+    .Run(move o)
+}
+
+priv fn parsed(words: [str]) -> str needs { std.sys.Fs } {
+    let all: Vec<std.bytes.Bytes> = []
+    for w in words { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    try {
+        match parse_options(all, "")? {
+            .Help => "help"
+            .Version => "version"
+            .Run(o) => "rules=${o.paths.rules.len()} in=${o.paths.inclusive} max=${o.max_blob_size} refs=${std.text.join(o.refs, ",")} partial=${o.partial} repack=${o.repacks()} rr=${o.replace_refs}"
+        }
+    } catch { Stop { text, .. } => text }
+}
+
+test "options" {
+    provide { std.sys.MemFs } {
+        assert parsed([]).contains("No arguments")
+        assert parsed(["-h"]) == "help"
+        assert parsed(["--version"]) == "version"
+        assert parsed(["--path", "a", "--path-glob=*.c"]) == "rules=3 in=true max=0 refs=--all partial=false repack=true rr="
+        assert parsed(["--invert-paths", "--path=a"]).contains("in=false")
+        assert parsed(["--path-rename", "a:b"]).contains("in=false")
+        assert parsed(["--strip-blobs-bigger-than", "2K"]).contains("max=2048")
+        assert parsed(["--strip-blobs-bigger-than", "2X"]) == "Error: could not parse --strip-blobs-bigger-than argument 2X"
+        assert parsed(["--refs", "main", "dev", "--force"]).contains("refs=main,dev partial=true repack=false rr=update-no-add")
+        assert parsed(["--nope"]).contains("unsupported option: --nope")
+        assert parsed(["--path"]).contains("expected one argument")
+        assert parsed(["--force=1"]).contains("takes no value")
+        assert parsed(["--mailmap", "gone"]) == "Cannot read gone"
+        assert parsed(["--analyze", "--path", "x"]).contains("incompatible")
+        assert parsed(["--use-base-name", "--path-rename", "a:b"]).contains("incompatible")
+        assert parsed(["--prune-empty", "maybe"]).contains("choose from")
+    }
+}
