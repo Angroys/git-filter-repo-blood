@@ -1,0 +1,121 @@
+/// How we run git.
+namespace filterrepo
+
+/// A program and its arguments, as bytes, since names in a repository need not be UTF-8.
+pub struct Argv { priv words: Vec<std.bytes.Bytes> }
+
+pub fn Argv.new(words: [str]) -> Argv {
+    let a = Argv { words: [] }
+    a.add(words)
+    a
+}
+
+pub fn Argv.git(args: [str]) -> Argv {
+    let a = Argv.new(["git"])
+    a.add(args)
+    a
+}
+
+pub fn Argv.add(mut a: Argv, args: [str]) {
+    for s in args { a.words.push(std.bytes.Bytes.from_vec(std.bytes.of_str(s))) }
+}
+
+pub fn Argv.raw(move a: Argv, dir: str) -> std.sys.RawCommand {
+    let c = std.sys.RawCommand.new(move a.words)
+    c.in_dir(dir)
+    c
+}
+
+/// Children stay in our process group, so Ctrl-C reaches them.
+pub fn child_streams(stdin: std.sys.StdinMode, move stdout: std.sys.Stream) -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin, stdout, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+}
+
+pub struct Captured {
+    pub code: u8
+    pub out: std.bytes.Bytes
+}
+
+fn exit_code(e: std.sys.Exit) -> u8 { match e { .Code(code) => code, _ => 255 } }
+
+/// Runs a command in `dir` and collects its standard output.
+pub fn Argv.capture(move a: Argv, dir: str) -> Captured needs { std.sys.Process } fails { Stop } {
+    let out = std.bytes.Bytes.new()
+    let exit = try {
+        let child = std.sys.spawn_stdout_raw(a.raw(dir), child_streams(.Null, .Inherit))?
+        let more = true
+        while more { more = (child.read_some(mut out) ?? 0) > 0 }
+        child.close()?
+    } catch { e => fail Stop.io("cannot run git", e) }
+    Captured { code: exit_code(exit), out }
+}
+
+/// Like [[Argv.capture]], for commands that must succeed.
+pub fn git_output(dir: str, args: [str]) -> std.bytes.Bytes needs { std.sys.Process } fails { Stop } {
+    let c = Argv.git(args).capture(dir)?
+    if c.code != 0 { fail Stop { text: "fatal: 'git ${std.text.join(args.to_vec(), " ")}' failed" } }
+    move c.out
+}
+
+pub fn git_line(dir: str, args: [str]) -> str needs { std.sys.Process } fails { Stop } {
+    let out = git_output(dir, args)?
+    std.text.from_utf8_lossy(std.bytes.trim_ascii_end(out))
+}
+
+/// Runs git with our own output streams and answers its exit code.
+pub fn git_code(dir: str, args: [str]) -> u8 needs { std.sys.Process } fails { Stop } {
+    try { exit_code(std.sys.run_raw_inherit(Argv.git(args).raw(dir), child_streams(.Null, .Inherit))?) } catch {
+        e => fail Stop.io("cannot run git", e)
+    }
+}
+
+/// Runs git with `input` on its standard input.
+pub fn git_feed(dir: str, args: [str], input: [u8]) -> u8 needs { std.sys.Process } fails { Stop } {
+    let c = std.sys.command("git")
+    c.args = args.to_vec()
+    c.cwd = dir.clone()
+    try {
+        let child = std.sys.spawn_io(c, child_streams(.Pipe, .Inherit))?
+        // If git stops early, its exit code tells the story.
+        child.write_all(input) ?? ()
+        exit_code(child.close_exit()?)
+    } catch { e => fail Stop.io("cannot run git", e) }
+}
+
+/// Walks the pieces of `data` that end with `mark`, or with the end of the data.
+@derive(Copy)
+pub struct Pieces {
+    data: [u8]
+    mark: u8
+    at: u64 = 0
+}
+
+pub fn lines(data: [u8]) -> Pieces { Pieces { data, mark: '\n' } }
+
+/// The piece that starts at `at`, which then moves past it.
+pub fn next_piece(data: [u8], mark: u8, mut at: u64) -> Option<[u8]> from { data } {
+    if at >= data.len { return .None }
+    let from = at
+    let end = std.bytes.find_byte(data, from, data.len, mark)
+    at = end + 1
+    .Some(data[from..end])
+}
+
+pub fn Pieces.next(mut p: Pieces) -> Option<[u8]> { next_piece(p.data, p.mark, mut p.at) }
+
+/// Every ref and what it points at, by name.
+pub fn read_refs(dir: str) -> Map<Vec<u8>, Oid> needs { std.sys.Process } fails { Stop } {
+    let c = Argv.git(["show-ref"]).capture(dir)?
+    // 1 means that there are no refs, as in a new repository.
+    if c.code > 1 { fail Stop { text: "fatal: 'git show-ref' failed" } }
+    let refs: Map<Vec<u8>, Oid> = Map.new()
+    let p = lines(c.out)
+    while p.next() is .Some(line) {
+        if line.len < 42 { continue }
+        let .Some(oid) = Oid.parse(line[..40]) else { fail sha1_only() }
+        refs.insert(line[41..].to_vec(), oid)
+    }
+    refs
+}
+
+pub fn sha1_only() -> Stop { Stop.error("only repositories with SHA-1 object names are supported") }

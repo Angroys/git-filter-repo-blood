@@ -1,0 +1,245 @@
+/// A whole run: check, filter, update refs, report, clean up.
+namespace filterrepo
+
+const DAY_NS: i64 = 86_400_000_000_000
+
+/// An entry of the stash, which only the reflog lists.
+struct StashEntry {
+    oid: Oid
+    /// Who, when and why.
+    rest: Vec<u8>
+}
+
+fn Repo.stash_file(r: Repo) -> str { "${r.absolute_git_dir}/logs/refs/stash" }
+
+fn Repo.read_stash(r: Repo) -> Vec<StashEntry> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<StashEntry> = []
+    if !r.refs.contains(std.bytes.of_str("refs/stash")) || !(std.sys.Fs.exists(r.stash_file()) ?? false) { return out }
+    let text = try { std.sys.Fs.read(r.stash_file())? } catch { e => fail Stop.io("cannot read the stash", e) }
+    let all = lines(text)
+    while all.next() is .Some(line) {
+        if line.len < 82 { continue }
+        let .Some(oid) = Oid.parse(line[41..81]) else { fail Stop.error("cannot read the stash") }
+        out.push(StashEntry { oid, rest: line[82..].to_vec() })
+    }
+    out
+}
+
+fn Repo.write_stash(r: Repo, stash: [StashEntry], h: History) needs { Sys } fails { Stop } {
+    if stash.len == 0 { return }
+    let x = Index.new(h)
+    let text = std.bytes.Bytes.new()
+    let last = NO_OID
+    for s in stash {
+        let id = x.find(h, s.oid)
+        let new = if id == NONE { NO_OID } else { h.result(id) }
+        if new == NO_OID { continue }
+        push_pair(mut text, Pair { old: last, new })
+        text.push_byte(' ')
+        text.push_bytes(s.rest)
+        text.push_byte('\n')
+        last = new
+    }
+    try { std.sys.Fs.write(r.stash_file(), text.into_vec())? } catch { e => fail Stop.io("cannot write the stash", e) }
+    say("Rewrote the stash.\n")
+}
+
+/// Whether an earlier run left its record here, and the user wants to build on it.
+fn Repo.ran_before(r: Repo) -> bool needs { Sys } fails { Stop } {
+    let path = r.file("already_ran")
+    let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { return false }
+    if std.sys.Clock.wall().ns - st.modified.ns <= DAY_NS { return true }
+    say("The previous run is older than a day ($path already exists).\nTreat this run as a continuation of filtering in the previous run (Y/N)? ")
+    let answer = std.bytes.Bytes.new()
+    while std.bytes.find_byte(answer, 0, answer.len(), '\n') == answer.len() {
+        if (std.sys.Stdio.read_in(mut answer) ?? 0) == 0 { fail Stop.error("no answer") }
+    }
+    if lower(answer.byte(0)) == 'y' { return true }
+    try { std.sys.Fs.remove(path)? } catch { e => fail Stop.io("cannot remove the old record", e) }
+    false
+}
+
+/// Finds the blobs over the size limit.
+fn find_big_blobs(r: Repo, mut o: Options) needs { Sys } fails { Stop } {
+    let s = Source.open(
+        Argv.git(["cat-file", "--batch-all-objects", "--unordered", "--batch-check=%(objectname) %(objecttype) %(objectsize)"]), r.dir, "",
+    )?
+    let count: u64 = 0
+    try {
+        while s.line()? is .Some(line) {
+            let v = s.view(line)
+            if v.len > 46 && std.bytes.eq(v[41..46], b"blob ") {
+                count += 1
+                if number(v[46..])? > o.max_blob_size { let _ = o.strip.insert(Oid.parse(v[..40]) ?? fail sha1_only()) }
+            }
+            s.release()
+        }
+    } catch {
+        e => {
+            s.abort()
+            fail e
+        }
+    }
+    if s.close() != 0 { fail Stop.error("git cat-file failed; see above") }
+    if !o.quiet { say("Processed $count blob sizes\n") }
+}
+
+fn seconds_since(start: u64) -> str needs { std.sys.Clock } {
+    let hundredths = (std.sys.Clock.now() - start) / 10_000_000
+    let rest = hundredths % 100
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// Reads the new names that fast-import saved.
+fn learn_ids(r: Repo, mut h: History, marks: str) needs { Sys } fails { Stop } {
+    let text = try { std.sys.Fs.read(marks)? } catch { e => fail Stop.io("cannot read the marks of git fast-import", e) }
+    std.sys.Fs.remove(marks) ?? ()
+    let all = lines(text)
+    while all.next() is .Some(line) {
+        // `:MARK NAME`
+        let end = std.bytes.find_byte(line, 0, line.len, ' ')
+        if end == line.len { fail bad_stream(line) }
+        let id = h.of_mark(number(line[1..end])?.to_u32())
+        if id != NONE { h.nodes[id.to_u64()].new = Oid.parse(line[end + 1..]) ?? fail sha1_only() }
+    }
+}
+
+/// Drops refs that lost their history, and updates `refs/replace/`.
+fn update_refs(mut r: Repo, f: Filter) needs { Sys } fails { Stop } {
+    let orders = std.bytes.Bytes.new()
+    if !f.options.partial {
+        f.refs.for_each { name, used =>
+            if used.exported && !used.imported && (std.bytes.starts_with(name, b"refs/") || std.bytes.eq(name, b"HEAD")) {
+                push_line(mut orders, "delete ", name)
+            }
+        }
+    }
+    let renames: Map<Oid, Oid> = Map.new()
+    let how = f.options.replace_refs
+    let adds = how == "delete-and-add" || how == "update-or-add" || how == "update-and-add"
+    if adds {
+        for n in f.history.nodes { if n.filtered && !n.skipped && n.new != n.old { renames.insert(n.old, n.new) } }
+    }
+    let prefix = b"refs/replace/"
+    let replaced: Set<Oid> = Set.new()
+    for name in r.refs.keys() {
+        if !std.bytes.starts_with(name, prefix) { continue }
+        let _ = replaced.insert(r.refs.remove(name) ?? NO_OID)
+        let .Some(old) = Oid.parse(name.view_of()[prefix.len..]) else { continue }
+        if how == "delete-no-add" || (how == "delete-and-add" && !renames.contains(old)) { push_line(mut orders, "delete ", name) }
+    }
+    renames.for_each { old, new =>
+        if how != "update-or-add" || !replaced.contains(old) {
+            orders.push_str("update refs/replace/")
+            push_pair(mut orders, Pair { old, new })
+            orders.push_byte('\n')
+        }
+    }
+    r.change_refs(orders)?
+}
+
+fn clean_up(r: Repo, f: Filter, stash: [StashEntry]) needs { Sys } fails { Stop } {
+    let quiet = f.options.quiet
+    let repack = f.options.repacks()
+    if repack && !quiet { say("Repacking your repo and cleaning out old unneeded objects\n") }
+    let steps: Vec<Vec<str>> = []
+    if !r.bare { steps.push(if quiet { ["reset", "--quiet", "--hard"] } else { ["reset", "--hard"] }) }
+    if repack {
+        steps.push(["reflog", "expire", "--expire=now", "--all"])
+        steps.push(if quiet { ["gc", "--quiet", "--prune=now"] } else { ["gc", "--prune=now"] })
+    }
+    for step in steps {
+        if git_code(r.dir, step)? != 0 { fail Stop { text: "fatal: running 'git ${std.text.join(step, " ")}' failed!" } }
+        if step[0] == "reflog" { r.write_stash(stash, f.history)? }
+    }
+}
+
+fn check_git(dir: str) needs { Sys } fails { Stop } {
+    let parts = git_line(dir, ["version"])?.split(" ")
+    let numbers = if parts.len() > 2 { parts[2].split(".") } else { [] }
+    if numbers.len() < 2 { return }
+    let major = std.num.parse_u64(numbers[0]) ?? 0
+    let minor = std.num.parse_u64(numbers[1]) ?? 0
+    if major < 2 || (major == 2 && minor < 28) { fail Stop.error("need git >= 2.28.0") }
+}
+
+/// Rewrites the repository in `dir`.
+pub fn rewrite(move o: Options, dir: str) needs { Sys } fails { Stop } {
+    let start = std.sys.Clock.now()
+    check_git(dir)?
+    let r = Repo.open(dir)?
+    let again = r.ran_before()?
+    if o.replace_refs == "" { o.replace_refs = "delete-no-add" }
+    if o.replace_refs == "old-default" { o.replace_refs = if again { "update-or-add" } else { "update-and-add" } }
+    if !o.force && !again { r.check_fresh()? }
+    // Read this before anything changes, in case it is damaged.
+    let earlier = if again { Earlier.read(r)? } else { Earlier {} }
+    let stash: Vec<StashEntry> = if o.refs.len() == 1 && o.refs[0] == "--all" { r.read_stash()? } else { [] }
+    if !o.dry_run && !o.partial { r.adopt_origin()? }
+    r.make_folder()?
+
+    let export = Argv.git([
+        "fast-export", "--show-original-ids", "--signed-tags=strip", "--tag-of-filtered-object=rewrite",
+        "--fake-missing-tagger", "--reference-excluded-parents", "--use-done-feature", "--mark-tags",
+        if o.keep_encoding { "--reencode=no" } else { "--reencode=yes" },
+    ])
+    if o.text.is_none() {
+        export.add(["--no-data"])
+        if o.max_blob_size > 0 { find_big_blobs(r, mut o)? }
+    }
+    if o.date_order { export.add(["--date-order"]) }
+    export.add(o.refs)
+    for s in stash {
+        let name = std.bytes.Bytes.new()
+        s.oid.write(mut name)
+        export.add([std.text.from_utf8_lossy(name)])
+    }
+    let before = r.file("fast-export.original")
+    let after = r.file("fast-export.filtered")
+    let marks = r.file("marks.tmp")
+    let import: Vec<str> = []
+    if o.dry_run {
+        try {
+            std.sys.Fs.write(before, [])?
+            std.sys.Fs.write(after, [])?
+        } catch { e => fail Stop.io("cannot write the streams", e) }
+    } else {
+        import = ["-c", "core.ignorecase=false", "fast-import", "--force", "--quiet", "--date-format=raw-permissive", "--export-marks=$marks"]
+    }
+
+    let dry = o.dry_run
+    let f = Filter.new(move o)
+    run_streams(mut f, move export, dir, if dry { before } else { "" }, import, after)?
+    say("New history written in ${seconds_since(start)} seconds${if f.options.repacks() { "; now repacking/cleaning" } else { "" }}...\n")
+    if dry {
+        say("NOTE: Not running fast-import or cleaning up; --dry-run passed.\n      Requested filtering can be seen by comparing:\n        $before\n        $after\n")
+        return
+    }
+    learn_ids(r, mut f.history, marks)?
+    update_refs(mut r, f)?
+    write_reports(r, f, earlier, again)?
+    clean_up(r, f, stash)?
+    say("Completely finished after ${seconds_since(start)} seconds.\n")
+}
+
+fn run_streams(mut f: Filter, move export: Argv, dir: str, copy: str, import: [str], dry: str) needs { Sys } fails { Stop } {
+    let p = Pipes.open(dir, import, dry)?
+    let s = try { Source.open(move export, dir, copy)? } catch {
+        e => {
+            p.abort()
+            fail e
+        }
+    }
+    try { f.run(mut s, mut p)? } catch {
+        e => {
+            s.abort()
+            p.abort()
+            fail e
+        }
+    }
+    if s.close() != 0 {
+        p.abort()
+        fail Stop.error("fast-export failed; see above.")
+    }
+    if p.close() != 0 { fail Stop.error("fast-import failed; see above.") }
+}

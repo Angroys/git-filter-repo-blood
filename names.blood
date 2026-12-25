@@ -1,0 +1,111 @@
+/// Path quoting, and a table that gives every path a small number.
+namespace filterrepo
+
+/// Undoes git's C-style quoting. Unquoted names come back as they are.
+pub fn unquote(name: [u8]) -> Vec<u8> {
+    if name.len < 2 || name[0] != '"' { return name.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(name.len)
+    let at: u64 = 1
+    let end = name.len - 1
+    while at < end {
+        let c = name[at]
+        at += 1
+        if c != '\\' || at >= end { out.push(c); continue }
+        let e = name[at]
+        at += 1
+        if e >= '0' && e <= '7' && at + 1 < end {
+            out.push(((e - '0').to_u64() * 64 + (name[at] - '0').to_u64() * 8 + (name[at + 1] - '0').to_u64()).to_u8())
+            at += 2
+            continue
+        }
+        out.push(match e { 'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => e })
+    }
+    out
+}
+
+/// Quotes only what fast-import cannot read as it is.
+pub fn push_quoted(mut out: std.bytes.Bytes, name: [u8]) {
+    if !(name.len > 0 && name[0] == '"') && std.bytes.find_byte(name, 0, name.len, '\n') == name.len {
+        out.push_bytes(name)
+        return
+    }
+    out.push_byte('"')
+    for c in name {
+        let short: u8 = match c { 7 => 'a', 8 => 'b', 12 => 'f', 10 => 'n', 13 => 'r', 9 => 't', 11 => 'v', '"' => '"', '\\' => '\\', _ => 0 }
+        if short != 0 {
+            out.push_byte('\\')
+            out.push_byte(short)
+        } else if c >= 127 {
+            out.push_byte('\\')
+            out.push_byte('0' + (c >> 6))
+            out.push_byte('0' + ((c >> 3) & 7))
+            out.push_byte('0' + (c & 7))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Text for people: bytes that are not UTF-8 become `\xNN`.
+pub fn printable(name: [u8]) -> str {
+    if std.bytes.is_valid_utf8(name) { return std.text.from_utf8_lossy(name) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < name.len {
+        let n = std.bytes.utf8_step(name, at) ?? 0
+        if n == 0 {
+            out.push_str("\\x")
+            out.push_byte(HEX.byte((name[at] >> 4).to_u64()))
+            out.push_byte(HEX.byte((name[at] & 15).to_u64()))
+            at += 1
+        } else {
+            out.push_bytes(name[at..at + n])
+            at += n
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Paths, each stored once. A path's number is its place in the table.
+pub struct Names { priv map: Map<Vec<u8>, ()> }
+
+pub fn Names.new() -> Names { Names { map: Map.new() } }
+
+pub fn Names.len(n: Names) -> u64 { n.map.len() }
+
+pub fn Names.id(mut n: Names, path: [u8]) -> u32 {
+    if n.map.index_of_slice_opt(path) is .Some(i) { return i.to_u32() }
+    let id = n.map.len()
+    n.map.insert(path.to_vec(), ())
+    id.to_u32()
+}
+
+pub fn Names.find(n: Names, path: [u8]) -> Option<u32> {
+    if n.map.index_of_slice_opt(path) is .Some(i) { .Some(i.to_u32()) } else { .None }
+}
+
+pub fn Names.path(n: Names, id: u32) -> [u8] { n.map.keys_view()[id.to_u64()].view_of() }
+
+test "quoting" {
+    assert std.bytes.eq(unquote(b"plain"), b"plain")
+    assert std.bytes.eq(unquote(b"\"a b\""), b"a b")
+    assert std.bytes.eq(unquote(b"\"\\303\\251\\t\\\"\\\\\""), "é\t\"\\")
+    let out = std.bytes.Bytes.new()
+    push_quoted(mut out, "é x")
+    assert std.bytes.eq(out, "é x")
+    out.clear()
+    push_quoted(mut out, "\"é\n")
+    assert std.bytes.eq(out, b"\"\\\"\\303\\251\\n\"")
+    assert std.bytes.eq(unquote(out), "\"é\n")
+    assert printable("é") == "é"
+    assert printable([97, 0xff, 98]) == "a\\xffb"
+}
+
+test "path numbers" {
+    let n = Names.new()
+    assert n.id(b"a") == 0
+    assert n.id(b"b") == 1
+    assert n.id(b"a") == 0
+    assert std.bytes.eq(n.path(1), b"b")
+}

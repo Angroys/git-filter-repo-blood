@@ -1,0 +1,402 @@
+/// `--analyze`: reports on what takes up space in the history.
+namespace filterrepo
+
+/// The first entry of `Analysis.dates`: not deleted.
+const PRESENT: u32 = 0
+const NO_CLASS: u32 = 0xffff_ffff
+
+struct Blob {
+    oid: Oid
+    size: u64
+    packed: u64
+}
+
+struct PathFacts {
+    file_deleted: u32 = PRESENT
+    tree_deleted: u32 = PRESENT
+    /// The names this path goes by, in `Analysis.classes`.
+    class: u32 = NO_CLASS
+    /// Commits that renamed it to something else.
+    renamed_in: Vec<u32> = []
+    is_file: bool = false
+}
+
+struct Analysis {
+    blobs: Vec<Blob>
+    by_oid: Map<Oid, u32>
+    history: History
+    commits: Map<Oid, u32>
+    paths: Names
+    facts: Vec<PathFacts>
+    dates: Names
+    classes: Vec<Vec<u32>>
+    /// Which blob was at which path: the blob in the high half, the path in the low half.
+    uses: Vec<u64>
+    count: u64
+}
+
+fn Analysis.path_id(mut a: Analysis, path: [u8]) -> u32 {
+    let id = a.paths.id(path)
+    if id == a.facts.len() { a.facts.push(PathFacts {}) }
+    id
+}
+
+/// All names of a path, itself included.
+fn Analysis.class_of(a: Analysis, path: u32) -> Vec<u32> {
+    let class = a.facts[path.to_u64()].class
+    if class == NO_CLASS { [path] } else { a.classes[class.to_u64()].clone() }
+}
+
+fn Analysis.commit_id(mut a: Analysis, name: [u8]) -> u32 fails { Stop } {
+    let oid = Oid.parse(name) ?? fail sha1_only()
+    if a.commits.index_of_opt(oid) is .Some(i) { return a.commits.values_view()[i] }
+    let id = a.history.add(0, oid)
+    a.commits.insert(oid, id)
+    id
+}
+
+fn read_blob_sizes(dir: str, quiet: bool) -> Analysis needs { Sys } fails { Stop } {
+    let raw = git_output(dir, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)"])?
+    let a = Analysis {
+        blobs: [], by_oid: Map.new(), history: History.new(), commits: Map.new(), paths: Names.new(), facts: [],
+        dates: Names.new(), classes: [], uses: [], count: 0,
+    }
+    let _ = a.dates.id(b"")
+    let all = lines(raw)
+    while all.next() is .Some(line) {
+        if line.len < 46 || !std.bytes.eq(line[41..46], b"blob ") { continue }
+        let oid = Oid.parse(line[..40]) ?? fail sha1_only()
+        let gap = std.bytes.find_byte(line, 46, line.len, ' ')
+        if gap == line.len { fail bad_stream(line) }
+        a.by_oid.insert(oid, a.blobs.len().to_u32())
+        a.blobs.push(Blob { oid, size: number(line[46..gap])?, packed: number(line[gap + 1..])? })
+    }
+    if !quiet { say("Processed ${a.blobs.len()} blob sizes\n") }
+    a
+}
+
+/// Reads one line of `git diff-tree -c --raw --combined-all-paths`.
+fn Analysis.change(mut a: Analysis, commit: u32, date: u32, parents: u64, line: [u8]) fails { Stop } {
+    // One colon per parent, then the modes, the object names, the kinds of change and the paths.
+    let olds = std.num.max(parents, 1)
+    let modes = olds
+    let oids = modes + (olds + 1) * 7
+    let kinds = oids + (olds + 1) * 41
+    if line.len <= kinds { fail bad_stream(line) }
+    let kinds_end = std.bytes.find_byte(line, kinds, line.len, '\t')
+    let kind = line[kinds..kinds_end]
+    if parents == 1 && kind.len > 0 && kind[0] == 'R' { kind = b"R" }
+    let names: Vec<u32> = []
+    let at = kinds_end + 1
+    while next_piece(line, '\t', mut at) is .Some(name) { names.push(a.path_id(unquote(name))) }
+    if names.len() == 0 { fail bad_stream(line) }
+    let path = names[names.len() - 1]
+
+    let mode = line[modes + olds * 7..modes + olds * 7 + 6]
+    if std.bytes.eq(mode, b"160000") { return }
+    if std.bytes.eq(mode, b"000000") {
+        let was_tree = false
+        for i in 0..olds { if std.bytes.eq(line[modes + i * 7..modes + i * 7 + 6], b"040000") { was_tree = true } }
+        for f in a.class_of(path) {
+            if was_tree { a.facts[f.to_u64()].tree_deleted = date } else { a.facts[f.to_u64()].file_deleted = date }
+        }
+        return
+    }
+    for c in kind { if c != 'A' && c != 'M' && c != 'T' && c != 'R' { fail Stop { text: "Unhandled change type(s): ${printable(kind)}" } } }
+
+    let is_tree = std.bytes.eq(mode, b"040000")
+    if !is_tree {
+        a.facts[path.to_u64()].is_file = true
+        let oid = Oid.parse(line[oids + olds * 41..oids + olds * 41 + 40]) ?? fail sha1_only()
+        let blob = a.by_oid.get_cloned(oid) ?? {
+            let id = a.blobs.len().to_u32()
+            a.blobs.push(Blob { oid, size: 0, packed: 0 })
+            a.by_oid.insert(oid, id)
+            id
+        }
+        a.uses.push(blob.to_u64() << 32 | path.to_u64())
+    }
+    let class = a.class_of(path)
+    for f in class {
+        if is_tree { a.facts[f.to_u64()].tree_deleted = PRESENT } else { a.facts[f.to_u64()].file_deleted = PRESENT }
+    }
+    if class[class.len() - 1] != path {
+        // The path was renamed and is back. If that rename is in our past, this is another file.
+        let apart = false
+        for c in a.facts[path.to_u64()].renamed_in.clone() { if a.history.is_ancestor(c, commit, false) { apart = true } }
+        if apart { for f in class { a.facts[f.to_u64()].class = NO_CLASS } }
+    }
+    if is_tree { return }
+    for i in 0..kind.len {
+        if kind[i] != 'R' || i >= names.len() { continue }
+        let old = names[i]
+        a.join(old, path)
+        if !a.facts[old.to_u64()].renamed_in.contains(commit) { a.facts[old.to_u64()].renamed_in.push(commit) }
+    }
+}
+
+/// Notes that `old` became `new`.
+fn Analysis.join(mut a: Analysis, old: u32, new: u32) {
+    let class = a.class_of(old)
+    if a.facts[old.to_u64()].class != NO_CLASS && class.contains(new) { return }
+    class.push(new)
+    let id = a.classes.len().to_u32()
+    for f in class { a.facts[f.to_u64()].class = id }
+    a.classes.push(move class)
+}
+
+fn Analysis.read_history(mut a: Analysis, mut s: Source, quiet: bool) needs { Sys } fails { Stop } {
+    let shown = std.sys.Clock.now()
+    while true {
+        s.release()
+        let .Some(name) = s.line()? else { break }
+        let .Some(above) = s.line()? else { break }
+        let .Some(day) = s.line()? else { break }
+        let commit = a.commit_id(s.view(name))?
+        let parents: Vec<u32> = []
+        let words = Pieces { data: s.view(above), mark: ' ' }
+        while words.next() is .Some(word) { parents.push(a.commit_id(word)?) }
+        a.history.set_parents(commit, parents, [])
+        let date = a.dates.id(s.view(day))
+        a.count += 1
+        if !quiet && a.count % 64 == 0 && std.sys.Clock.now() - shown > PROGRESS_NS {
+            shown = std.sys.Clock.now()
+            say("\rProcessed ${a.count} commits")
+        }
+        // An empty line announces changes.
+        let .Some(next) = s.line()? else { break }
+        if next.to > next.from {
+            s.back(next)
+            continue
+        }
+        while s.line()? is .Some(line) {
+            if line.to == line.from || s.view(line)[0] != ':' {
+                s.back(line)
+                break
+            }
+            a.change(commit, date, parents.len(), s.view(line))?
+        }
+    }
+    if !quiet { say("\rProcessed ${a.count} commits\n") }
+}
+
+/// The sizes of everything below a name.
+@derive(Copy)
+struct Total {
+    size: u64 = 0
+    packed: u64 = 0
+    deleted: u32 = PRESENT
+}
+
+struct Totals {
+    names: Names
+    rows: Vec<Total> = []
+}
+
+fn Totals.add(mut t: Totals, name: [u8], x: Total) -> u64 {
+    let id = t.names.id(name).to_u64()
+    if id == t.rows.len() { t.rows.push(Total { deleted: x.deleted }) }
+    t.rows[id].size += x.size
+    t.rows[id].packed += x.packed
+    id
+}
+
+/// The last dot and what follows, unless the name starts with that dot.
+fn extension(path: [u8]) -> [u8] {
+    let from = match std.bytes.rfind_byte(path, '/') { .Some(i) => i + 1, .None => 0 }
+    let dot = std.bytes.rfind_byte(path, '.') ?? 0
+    let i = from
+    while i < path.len && path[i] == '.' { i += 1 }
+    if dot > i { path[dot..] } else { path[path.len..] }
+}
+
+fn push_column(mut out: std.bytes.Bytes, n: u64) {
+    let digits = "$n"
+    for _ in digits.len()..10u64 { out.push_byte(' ') }
+    out.push_str(digits)
+    out.push_byte(' ')
+}
+
+/// A table of names, the biggest packed size first.
+fn Totals.table(t: Totals, dates: Names, only_deleted: bool, title: str, kind: str, empty: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== $title ===\nFormat: unpacked size, packed size, date deleted, $kind\n")
+    let order: Vec<u32> = []
+    for i in 0..t.rows.len() { if !only_deleted || t.rows[i].deleted != PRESENT { order.push(i.to_u32()) } }
+    order.sort_unstable_by { a, b =>
+        let by_size = t.rows[b.to_u64()].packed.cmp(t.rows[a.to_u64()].packed)
+        if by_size == .Equal { std.bytes.cmp(t.names.path(b), t.names.path(a)) } else { by_size }
+    }
+    for id in order {
+        let row = t.rows[id.to_u64()]
+        out.push_str("  ")
+        push_column(mut out, row.size)
+        push_column(mut out, row.packed)
+        let day: [u8] = if row.deleted == PRESENT { b"<present>" } else { dates.path(row.deleted) }
+        out.push_bytes(day)
+        for _ in day.len..11u64 { out.push_byte(' ') }
+        let name = t.names.path(id)
+        if name.len == 0 { out.push_str(empty) } else { out.push_bytes(name) }
+        out.push_byte('\n')
+    }
+    out
+}
+
+fn Analysis.renames(a: Analysis) -> std.bytes.Bytes {
+    let live: Vec<u32> = []
+    for f in a.facts { if f.class != NO_CLASS { live.push(f.class) } }
+    live.sort_unstable_by { x, y => a.compare_classes(x, y) }
+    let out = std.bytes.Bytes.new()
+    for i in 0..live.len() {
+        if i > 0 && a.compare_classes(live[i - 1], live[i]) == .Equal { continue }
+        let class = a.classes[live[i].to_u64()].view_of()
+        out.push_str("${printable(a.paths.path(class[0]))} ->\n")
+        for f in class[1..] { out.push_str("    ${printable(a.paths.path(f))}\n") }
+    }
+    out
+}
+
+fn Analysis.compare_classes(a: Analysis, x: u32, y: u32) -> Ordering {
+    let p = a.classes[x.to_u64()].view_of()
+    let q = a.classes[y.to_u64()].view_of()
+    for i in 0..std.num.min(p.len, q.len) {
+        let c = std.bytes.cmp(a.paths.path(p[i]), a.paths.path(q[i]))
+        if c != .Equal { return c }
+    }
+    p.len.cmp(q.len)
+}
+
+/// Each blob with all its paths. `uses` is sorted.
+fn Analysis.blob_table(a: Analysis) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("=== Files by sha and associated pathnames in reverse size ===\nFormat: sha, unpacked size, packed size, filename(s) object stored as\n")
+    // Where each blob's run in `uses` begins.
+    let runs: Vec<u64> = []
+    for i in 0..a.uses.len() { if i == 0 || a.uses[i] >> 32 != a.uses[i - 1] >> 32 { runs.push(i) } }
+    runs.sort_unstable_by { x, y =>
+        let p = a.blobs[a.uses[x] >> 32]
+        let q = a.blobs[a.uses[y] >> 32]
+        let by_size = q.packed.cmp(p.packed)
+        if by_size == .Equal { q.oid.cmp(p.oid) } else { by_size }
+    }
+    for from in runs {
+        let blob = a.uses[from] >> 32
+        let names: Vec<u32> = []
+        let i = from
+        while i < a.uses.len() && a.uses[i] >> 32 == blob {
+            names.push((a.uses[i] & 0xffff_ffff).to_u32())
+            i += 1
+        }
+        names.sort_unstable_by { x, y => std.bytes.cmp(a.paths.path(x), a.paths.path(y)) }
+        out.push_str("  ")
+        a.blobs[blob].oid.write(mut out)
+        out.push_byte(' ')
+        push_column(mut out, a.blobs[blob].size)
+        push_column(mut out, a.blobs[blob].packed)
+        if names.len() > 1 { out.push_byte('[') }
+        for k in 0..names.len() {
+            if k > 0 { out.push_str(", ") }
+            out.push_bytes(a.paths.path(names[k]))
+        }
+        if names.len() > 1 { out.push_byte(']') }
+        out.push_byte('\n')
+    }
+    out
+}
+
+fn save(folder: str, name: str, text: std.bytes.Bytes) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.write("$folder/$name", text.view_of().to_vec())? } catch { e => fail Stop.io("cannot write the report", e) }
+}
+
+fn Analysis.write(mut a: Analysis, folder: str) needs { std.sys.Fs } fails { Stop } {
+    a.uses.sort_unstable()
+    a.uses.dedup()
+    let sums: Vec<Total> = Vec.filled(a.facts.len(), Total {})
+    for u in a.uses {
+        let path = u & 0xffff_ffff
+        sums[path].size += a.blobs[u >> 32].size
+        sums[path].packed += a.blobs[u >> 32].packed
+    }
+    let paths = Totals { names: Names.new() }
+    let dirs = Totals { names: Names.new() }
+    let extensions = Totals { names: Names.new() }
+    let all = Total {}
+    for i in 0..sums.len() {
+        if !a.facts[i].is_file { continue }
+        let name = a.paths.path(i.to_u32())
+        let x = sums[i]
+        x.deleted = a.facts[i].file_deleted
+        all.size += x.size
+        all.packed += x.packed
+        let _ = paths.add(name, x)
+        let e = extensions.add(extension(name), x)
+        // An extension is gone once all its files are, on the day of the last one.
+        let so_far = extensions.rows[e].deleted
+        if so_far != PRESENT && (x.deleted == PRESENT || std.bytes.cmp(a.dates.path(x.deleted), a.dates.path(so_far)) == .Greater) {
+            extensions.rows[e].deleted = x.deleted
+        }
+        let end = name.len
+        while end > 0 {
+            end = std.bytes.rfind_byte(name[..end], '/') ?? 0
+            let d = dirs.add(name[..end], x)
+            dirs.rows[d].deleted = PRESENT
+        }
+    }
+    for i in 0..a.facts.len() {
+        if a.facts[i].tree_deleted == PRESENT { continue }
+        if dirs.names.find(a.paths.path(i.to_u32())) is .Some(d) { dirs.rows[d.to_u64()].deleted = a.facts[i].tree_deleted }
+    }
+
+    let readme = std.bytes.Bytes.new()
+    readme.push_str("== Overall Statistics ==\n  Number of commits: ${a.count}\n  Number of filenames: ${paths.rows.len()}\n  Number of directories: ${dirs.rows.len()}\n  Number of file extensions: ${extensions.rows.len()}\n\n")
+    readme.push_str("  Total unpacked size (bytes): ${all.size}\n  Total packed size (bytes): ${all.packed}\n\n")
+    readme.push_str("== Caveats ==\n=== Sizes ===\n$ABOUT_SIZES\n=== Deletions ===\n$ABOUT_DELETIONS\n=== Renames ===\n$ABOUT_RENAMES\n")
+    save(folder, "README", readme)?
+    save(folder, "renames.txt", a.renames())?
+    save(folder, "directories-deleted-sizes.txt", dirs.table(a.dates, true, "Deleted directories by reverse size", "directory name", "<toplevel>"))?
+    save(folder, "directories-all-sizes.txt", dirs.table(a.dates, false, "All directories by reverse size", "directory name", "<toplevel>"))?
+    save(folder, "extensions-deleted-sizes.txt", extensions.table(a.dates, true, "Deleted extensions by reverse size", "extension name", "<no extension>"))?
+    save(folder, "extensions-all-sizes.txt", extensions.table(a.dates, false, "All extensions by reverse size", "extension name", "<no extension>"))?
+    save(folder, "path-deleted-sizes.txt", paths.table(a.dates, true, "Deleted paths by reverse accumulated size", "path name(s)", ""))?
+    save(folder, "path-all-sizes.txt", paths.table(a.dates, false, "All paths by reverse accumulated size", "path name", ""))?
+    save(folder, "blob-shas-and-paths.txt", a.blob_table())?
+}
+
+/// Writes the reports for the repository in `dir`.
+pub fn analyze(o: Options, dir: str) needs { Sys } fails { Stop } {
+    let r = Repo.open(dir)?
+    let folder = r.file("analysis")
+    if o.report_dir == "" { r.make_folder()? } else { folder = in_dir(dir, o.report_dir) }
+    if (std.sys.Fs.exists(folder) ?? false) && !o.force {
+        fail Stop { text: "Error: dir already exists (use --force to overwrite its reports): \"$folder\"" }
+    }
+    try { std.sys.Fs.make_dir_all(folder)? } catch { e => fail Stop.io("cannot create the report folder", e) }
+
+    let a = read_blob_sizes(dir, o.quiet)?
+    let command = Argv.new([
+        "sh", "-c",
+        "git rev-list --topo-order --reverse \"$$@\" | git diff-tree --stdin --always --root --format=%H%n%P%n%cd --date=short -M -t -c --raw --combined-all-paths",
+        "sh",
+    ])
+    command.add(o.refs)
+    let s = Source.open(move command, dir, "")?
+    try { a.read_history(mut s, o.quiet)? } catch {
+        e => {
+            s.abort()
+            fail e
+        }
+    }
+    if s.close() != 0 { fail Stop.error("rev-list|diff-tree pipeline failed; see above.") }
+    if a.count == 0 { fail Stop { text: "Nothing to analyze; repository is empty." } }
+    if !o.quiet { say("Writing reports to \"$folder\"...") }
+    a.write(folder)?
+    if !o.quiet { say("done.\nREADME: \"$folder/README\"\n") }
+}
+
+test "extensions" {
+    assert std.bytes.eq(extension(b"a.b/c.tar.gz"), b".gz")
+    assert std.bytes.eq(extension(b"a.b/c"), b"")
+    assert std.bytes.eq(extension(b"a/.bashrc"), b"")
+    assert std.bytes.eq(extension(b"a/.x.y"), b".y")
+    assert std.bytes.eq(extension(b"c."), b".")
+}

@@ -1,0 +1,16 @@
+/// Failures that end the program with a message.
+namespace filterrepo
+
+pub struct Stop {
+    pub text: str
+    pub code: u8 = 1
+}
+
+pub fn Stop.error(why: str) -> Stop { Stop { text: "Error: $why" } }
+
+pub fn Stop.io(what: str, e: std.sys.IoError) -> Stop { Stop { text: "Error: $what: $e" } }
+
+/// The machine services this program uses.
+pub bundle Sys = { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio }
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? () }

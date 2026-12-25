@@ -1,0 +1,322 @@
+/// Whole runs on small repositories. The expected names of commits come from git-filter-repo
+/// 7d9720d, run on the same history with the same options.
+namespace filterrepo
+
+/// A small history with a branch, a merge, tags, a rename and a message that names a commit.
+const STORY: str = "commit refs/heads/main
+mark :1
+committer Ann <ann@old.example.com> 1700000000 +0000
+data 5
+start
+M 100644 inline src/a.c
+data 7
+int a;
+
+M 100644 inline docs/guide.md
+data 6
+hello
+
+M 100644 inline README.md
+data 10
+token=abc
+
+
+commit refs/heads/main
+mark :2
+author Ann <ann@old.example.com> 1700000100 +0100
+committer Bob <bob@example.com> 1700000100 +0000
+data 9
+only docs
+from :1
+M 100644 inline docs/guide.md
+data 12
+hello again
+
+
+commit refs/heads/topic
+mark :3
+committer Bob <bob@example.com> 1700000200 +0000
+data 18
+topic: secret plan
+from :1
+M 100644 inline src/b.c
+data 7
+secret
+
+M 100644 inline src/with space.txt
+data 2
+x
+
+
+commit refs/heads/main
+mark :4
+committer Ann <ann@old.example.com> 1700000300 +0000
+data 11
+merge topic
+from :2
+merge :3
+M 100644 inline src/b.c
+data 7
+secret
+
+M 100644 inline src/with space.txt
+data 2
+x
+
+M 100644 inline src/big.bin
+data 101
+0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789
+
+
+commit refs/heads/main
+mark :5
+committer Ann <ann@old.example.com> 1700000400 +0000
+data 21
+after 6e18 6f9ff90612
+from :4
+D src/a.c
+M 100644 inline lib/a.c
+data 7
+int a;
+
+
+reset refs/tags/light
+from :3
+
+tag v1
+from :5
+tagger Bob <bob@example.com> 1700000500 +0000
+data 4
+rel
+"
+
+/// The real machine, except that what we print is kept.
+bundle Quiet = { std.sys.Clock.Live, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture }
+
+struct Box {
+    root: str
+    dir: str
+}
+
+fn Box.new(story: str) -> Box needs { Sys } fails { Stop } {
+    let root = try { std.r#test.TempDir.with_prefix("git-filter-repo-blood-")?.keep() } catch { e => fail Stop.io("cannot create a folder", e) }
+    let dir = "$root/repo"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail Stop.io("cannot create a folder", e) }
+    let b = Box { root, dir }
+    let _ = git_output(b.dir, ["init", "-q", "-b", "main"])?
+    assert git_feed(b.dir, ["fast-import", "--quiet"], story)? == 0
+    b
+}
+
+fn Box.remove(b: Box) needs { Sys } { std.sys.Fs.remove_tree(b.root) ?? () }
+
+fn Box.put(b: Box, name: str, text: str) needs { Sys } fails { Stop } {
+    try { std.sys.Fs.write("${b.dir}/$name", std.bytes.of_str(text))? } catch { e => fail Stop.io("cannot write", e) }
+}
+
+fn Box.get(b: Box, name: str) -> str needs { Sys } {
+    std.text.from_utf8_lossy(std.sys.Fs.read("${b.dir}/$name") ?? [])
+}
+
+/// Runs the program with these options.
+fn Box.run(b: Box, words: [str]) needs { Sys } fails { Stop } {
+    let all: Vec<std.bytes.Bytes> = []
+    for w in words { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    match move parse_options(all, b.dir)? {
+        .Run(options) => if options.analyze { analyze(options, b.dir)? } else { rewrite(move options, b.dir)? }
+        _ => fail Stop.error("nothing to run")
+    }
+}
+
+fn Box.ref(b: Box, name: str) -> str needs { Sys } fails { Stop } {
+    match read_refs(b.dir)?.get_cloned(std.bytes.of_str(name)) {
+        .Some(oid) => {
+            let out = std.bytes.Bytes.new()
+            oid.write(mut out)
+            std.text.from_utf8_lossy(out)
+        }
+        .None => "gone"
+    }
+}
+
+/// Filters `STORY` and compares the branches and the annotated tag.
+fn check(words: [str], main: str, topic: str, tag_name: str, tag: str) needs { Sys } fails { Stop } {
+    let b = Box.new(STORY)?
+    defer b.remove()
+    b.put("rules", "secret==>public\nregex:token=(\\w+)==>\\1\n")?
+    b.put("people", "Anna <ann@example.com> <ann@old.example.com>\n")?
+    let all = words.to_vec()
+    all.push("--force")
+    all.push("--no-gc")
+    b.run(all)?
+    assert b.ref("refs/heads/main")? == main
+    assert b.ref("refs/heads/topic")? == topic
+    assert b.ref("refs/tags/light")? == topic
+    assert b.ref("refs/tags/$tag_name")? == tag
+}
+
+test "keep a directory" {
+    provide { Quiet } {
+        check(
+            ["--path", "src"],
+            "48035c8f99e5572e8144e422d671ab8682bf4106", "a1c83452f6ae30568de523f24562c990792972dc", "v1", "8f9a8861e84c12428ae878ca1969ee7fce1ad5b4",
+        )?
+    }
+}
+
+test "make a directory the root" {
+    provide { Quiet } {
+        check(
+            ["--subdirectory-filter", "src"],
+            "ceb1d91ef566aaac509ee92f8d57841c48f55e0c", "c25a75cf12ad2ceba6a7d802f0b6dc22b93d8ee9", "v1", "4da8123d7ba900e6d902f021a125d23a54a0169f",
+        )?
+    }
+}
+
+test "drop a directory and rename people" {
+    provide { Quiet } {
+        check(
+            ["--path", "docs", "--invert-paths", "--mailmap", "people"],
+            "5b6606df93ce55ec95c876029cdc04080afb3994", "1e8d41d5205e5c325678a2919f04b90d32c12bd0", "v1", "3dfe98c8906e2a51f8f019c340980d958e031fbc",
+        )?
+    }
+}
+
+test "move into a directory and rename a tag" {
+    provide { Quiet } {
+        check(
+            ["--to-subdirectory-filter", "mod", "--tag-rename", "v:old-v"],
+            "3c5c9730a6b87a0fad3f67eb77fe8dae135207b6", "37814475080863fd2233f8b6296862f665f31219", "old-v1", "4cf068d4c533f9b2d3272a5861ad4de86a03c0b1",
+        )?
+    }
+}
+
+test "replace text" {
+    provide { Quiet } {
+        check(
+            ["--replace-text", "rules", "--replace-message", "rules"],
+            "a34e5621ab3f8df3cad1a683926e68dd85108781", "2642e83e12aa575db8780444b23c17279b9107d3", "v1", "7beba53203f66a8f65c8e3934eedecd0baa73ccc",
+        )?
+    }
+}
+
+test "drop big files" {
+    provide { Quiet } {
+        check(
+            ["--strip-blobs-bigger-than", "50"],
+            "d7943fbc2d1e39f37846cdfbf5c2742accdf0316", "031be68b6d4e52963f927edcf843c00fe8cf10d1", "v1", "3539cfc8182f6337eda8c5248c49aa06b483488f",
+        )?
+    }
+}
+
+test "commits that became empty go" {
+    provide { Quiet } {
+        check(
+            ["--path", "docs"],
+            "77bfba7e7a3d0a05c40b1bcc86cd98f90dccd19d", "015cfc244a99e74faf485c56c2f9e04d9b8db4d4", "v1", "5256403895d4994e40abe831911ec6503e30b668",
+        )?
+    }
+}
+
+test "globs and renames" {
+    provide { Quiet } {
+        check(
+            ["--path-glob", "*.c", "--path-rename", "lib/:src/"],
+            "caf147261bd73f8899660aed01b78711f8cd84bd", "caf147261bd73f8899660aed01b78711f8cd84bd", "v1", "f9fa42813ea666b6e824bba85af1443d838b3ccd",
+        )?
+    }
+}
+
+test "a dropped file stays away when a merge is simplified" {
+    provide { Quiet } {
+        let b = Box.new(STORY)?
+        defer b.remove()
+        b.put("rules", "secret==>public\n")?
+        b.run(["--path", "src", "--strip-blobs-bigger-than", "50", "--replace-text", "rules", "--force", "--no-gc"])?
+        // The merge now follows from `topic` alone, so its changes are read again.
+        assert git_line(b.dir, ["ls-tree", "-r", "--name-only", "main~1"])? == "src/a.c\nsrc/b.c\nsrc/with space.txt"
+        assert git_line(b.dir, ["show", "main:src/b.c"])? == "public"
+    }
+}
+
+test "a dry run changes nothing" {
+    provide { Quiet } {
+        let b = Box.new(STORY)?
+        defer b.remove()
+        let before = b.ref("refs/heads/main")?
+        b.run(["--path", "lib", "--force", "--dry-run"])?
+        assert b.ref("refs/heads/main")? == before
+        let after = b.get(".git/filter-repo/fast-export.filtered")
+        assert after.contains("data 5\nafter") == false
+        assert after.contains(" lib/a.c\n")
+        assert !after.contains("docs/")
+        assert b.get(".git/filter-repo/fast-export.original").contains("docs/guide.md")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Not running fast-import")
+    }
+}
+
+fn refusal(b: Box, words: [str]) -> str needs { Sys } {
+    try {
+        b.run(words)?
+        ""
+    } catch { Stop { text, .. } => text }
+}
+
+test "only a fresh clone is safe" {
+    provide { Quiet } {
+        let b = Box.new(STORY)?
+        defer b.remove()
+        let before = b.ref("refs/heads/main")?
+        let _ = git_output(b.dir, ["repack", "-adq"])?
+        assert refusal(b, ["--path", "src"]).contains("(expected one remote, origin)")
+        let _ = git_output(b.dir, ["remote", "add", "origin", "elsewhere"])?
+        // Unlike `git reset`, these leave no second entry in the reflog.
+        let _ = git_output(b.dir, ["read-tree", "HEAD"])?
+        let _ = git_output(b.dir, ["checkout-index", "-a"])?
+        b.put("new", "x")?
+        assert refusal(b, ["--path", "src"]).contains("(you have untracked changes)")
+        try { std.sys.Fs.remove("${b.dir}/new")? } catch { _ => assert false }
+        assert refusal(b, ["--path", "src"]).contains("refs/heads/main exists, but refs/remotes/origin/main not found")
+        assert b.ref("refs/heads/main")? == before
+        assert git_line(b.dir, ["remote"])? == "origin"
+    }
+}
+
+test "two files must not become one" {
+    provide { Quiet } {
+        let b = Box.new("commit refs/heads/main\nmark :1\ncommitter A <a@example.com> 1 +0000\ndata 0\nM 100644 inline a/x\ndata 1\n1\nM 100644 inline b/x\ndata 1\n2\n")?
+        defer b.remove()
+        let before = b.ref("refs/heads/main")?
+        assert refusal(b, ["--path-rename", "a/:b/", "--force"]).contains("colliding pathnames!")
+        assert b.ref("refs/heads/main")? == before
+    }
+}
+
+test "a second run adds to the reports" {
+    provide { Quiet } {
+        let b = Box.new(STORY)?
+        defer b.remove()
+        let first = b.ref("refs/heads/main")?
+        b.run(["--path", "docs", "--invert-paths", "--force", "--no-gc"])?
+        // No --force: the first run is on record.
+        b.run(["--path", "README.md", "--no-gc"])?
+        let last = b.ref("refs/heads/main")?
+        assert b.get(".git/filter-repo/commit-map").contains("$first 0000000000000000000000000000000000000000\n")
+        assert b.get(".git/filter-repo/ref-map").contains("$first $last refs/heads/main\n")
+        assert b.get(".git/filter-repo/changed-refs").starts_with("refs/heads/main\nrefs/heads/topic\n")
+        assert git_line(b.dir, ["log", "--format=%s", "--all"])? == "start"
+    }
+}
+
+test "an analysis" {
+    provide { Quiet } {
+        let b = Box.new(STORY)?
+        defer b.remove()
+        b.run(["--analyze"])?
+        assert b.get(".git/filter-repo/analysis/README").contains("Number of commits: 5\n  Number of filenames: 7\n  Number of directories: 4\n")
+        assert b.get(".git/filter-repo/analysis/renames.txt") == "src/a.c ->\n    lib/a.c\n"
+        assert b.get(".git/filter-repo/analysis/path-all-sizes.txt").contains(" 101 ")
+        assert refusal(b, ["--analyze"]).contains("dir already exists")
+        b.run(["--analyze", "--force"])?
+    }
+}
