@@ -1,11 +1,11 @@
-# git-filter-repo-blood
+# git-filter-repo-blood: a git-filter-repo alternative in Blood for rewriting git history
 
-Rewrites the history of a git repository: keeps, drops, moves or edits files in every commit. It is a smaller version of [git-filter-repo](https://github.com/newren/git-filter-repo), written in Blood, and gives the same commit ids for the options below.
-
-Blood is pre-alpha, and so is this. Work on a fresh clone and keep the original.
+git-filter-repo-blood is a smaller version of [git-filter-repo](https://github.com/newren/git-filter-repo) written in [Blood](https://github.com/anomalyco/blood) that rewrites git repository history to keep, drop, move, or edit files across commits. It is for developers who want common filtering, blob stripping, text replacement, mailmap, and repository analysis with matching commit ids for its supported options. Blood is pre-alpha and so is this program, so work on a fresh clone and keep the original.
 
 > **Not a full copy yet.** This first version does part of what git-filter-repo does. The goal is an exact copy, and the missing parts
 > are listed below.
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Build
 
@@ -75,3 +75,17 @@ The biggest process in either case is git, at 80 to 90 MB.
 ## Credit and licence
 
 Translated from git-filter-repo by Elijah Newren and contributors, which is under the MIT licence. This program is under the same licence; see `LICENSE`. It is not part of that project or endorsed by it.
+
+## Questions
+
+### Can git-filter-repo-blood replace git-filter-repo?
+
+Not completely, because both Blood and this first version are pre-alpha and it only implements part of git-filter-repo. It lacks Python callbacks, library usage, --sensitive-data-removal, Git LFS reports, --state-branch, --stdin, --source, --target, --debug, shortened option names, and macOS Unicode ref-normalization checks. It is an independent MIT-licensed translation not endorsed by git-filter-repo, so work on a fresh clone.
+
+### Does git-filter-repo-blood produce the same commit ids as git-filter-repo?
+
+In tests by this project against git-filter-repo commit 7d9720d, refs, objects, dry-run streams, and --analyze reports matched for every supported option except when --replace-text and --strip-blobs-bigger-than are combined on a simplified merge. Regular expressions also use Blood's regex package rather than Python's re, so rare patterns can behave differently.
+
+### How fast is git-filter-repo-blood compared to git-filter-repo?
+
+In approximate benchmarks measured by this project on a busy Mac with 8,000 commits and 3,000 files (16 MB), --replace-text --no-gc took 1.92 s versus 5.72 s and --path src with repacking took 1.40 s versus 2.49 s. The filter process itself used 7 MB for --path, 11 MB for --replace-text, and 26 MB for --analyze compared to 46 MB, 50 MB, and 52 MB for git-filter-repo, while git itself remained the largest process at 80 to 90 MB.
